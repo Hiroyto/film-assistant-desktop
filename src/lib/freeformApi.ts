@@ -743,7 +743,12 @@ export interface PeerQuestionInfo {
   answeredAt?: string;
   /** What the answer added, once it landed. */
   receipt?: PeerAnswerReceipt | null;
+  /** A discussion of the question (2026-11-13), kept to pick up again. */
+  discussion?: PeerTurn[];
+  /** 'discussion' when the answer was added from one (2026-11-14). */
+  answerVia?: string;
 }
+export interface PeerTurn { who: 'writer' | 'peer'; text: string; at?: string }
 export interface PeerAnswerReceipt {
   stickies: Array<{ id: string; text: string; on: string | null; onTitle: string }>;
   cards: Array<{ id: string; type: string; title: string }>;
@@ -778,6 +783,8 @@ export interface WorldEntry {
   label: string;
   /** A restatement (the badge's summary) when the entry came from a huddle. */
   source: string;
+  /** An imported entry's evidence: the script line it rests on (2026-11-15). */
+  quote?: string;
   touches: Array<{ id: string; type: string; role: string }>;
   establishedIn: string[];
   createdAt: string;
@@ -802,6 +809,8 @@ export interface SandboxBadge {
 }
 
 export interface ListProjectEntitiesResponse {
+  /** The story is on the merged board (2026-11-13): one set of cards. */
+  merged?: boolean;
   /** Sandbox reads only (includeParked): braindump ids whose whole job has
    *  finished (the worker's markers). The sandbox finishes a dump on this. */
   doneDumps?: string[];
@@ -1365,11 +1374,20 @@ export async function listProjectEntities(
 /** Answer a Peer question (2026-10-20): saved on the question at once, then
  *  the answer read places it on the board (2026-10-21), wherever the
  *  question hangs. Not a dump. `sandbox_peer_answer` says what it placed. */
-export async function answerPeerQuestion(req: { projectId: string; userId: string; questionId: string; text: string }, token: string): Promise<{ queued: boolean; questionId: string; braindumpId: string; cardId: string }> {
+export async function answerPeerQuestion(req: { projectId: string; userId: string; questionId: string; text: string; /** From a discussion: the sticky leads with what was added. */ via?: 'discussion' }, token: string): Promise<{ queued: boolean; questionId: string; braindumpId: string; cardId: string }> {
   if (useMock) return Promise.resolve({ queued: true, questionId: req.questionId, braindumpId: 'mock', cardId: '' });
   const result = await freshApiCall(apiPath!, { event: 'answer-peer-question', ...req }, token);
   if (!result.success) throw new Error(result.error || 'answer-peer-question failed');
   return (result.data?.body ?? result.data) as { queued: boolean; questionId: string; braindumpId: string; cardId: string };
+}
+
+/** DISCUSS A PEER QUESTION (2026-11-13): one turn of a discussion, saved on
+ *  the question. Talk only: the board changes when it is added to the card. */
+export async function peerDiscuss(req: { projectId: string; userId: string; questionId: string; text: string }, token: string): Promise<{ reply: string; discussion: PeerTurn[]; turnsLeft: number }> {
+  if (useMock) return Promise.resolve({ reply: 'Mock reply.', discussion: [], turnsLeft: 7 });
+  const result = await freshApiCall(apiPath!, { event: 'peer-discuss', ...req }, token);
+  if (!result.success) throw new Error(result.error || 'peer-discuss failed');
+  return (result.data?.body ?? result.data) as { reply: string; discussion: PeerTurn[]; turnsLeft: number };
 }
 
 /** Ad attribution (FIL-621): what brought this writer here, onto their
@@ -2267,6 +2285,9 @@ export interface UntagArcInvolvesCharacterResponse {
 // ---------------------------------------------------------------------------
 
 export interface SetCharacterDevelopmentRequest {
+  /** From the sandbox (2026-11-13): sees its own and template cards. '' as
+   *  the development clears the note. */
+  board?: 'sandbox';
   projectId: string;
   eventId: string;
   characterId: string;
@@ -2392,7 +2413,7 @@ export async function buildArcRun(
  *  composition lives client-side. Costs a model call — only ever fired by
  *  the writer pressing the button. */
 export async function buildCharacterArc(
-  req: { projectId: string; characterId: string; orderedEventIds: string[]; userId: string },
+  req: { projectId: string; characterId: string; orderedEventIds: string[]; userId: string; /** From the sandbox: sees its own cards; a new arc is parked. */ board?: 'sandbox' },
   token: string,
 ): Promise<BuildCharacterArcResponse> {
   if (useMock) {
@@ -4047,6 +4068,16 @@ export async function saveLabelSet(req: { projectId: string; userId: string; dim
   if (!result.success) throw new Error(result.error || 'save-label-set failed');
   return (result.data?.body ?? result.data) as { saved: boolean; labelSet?: LabelSet; set?: StorySet; paint?: string; cleared?: number };
 }
+/** THE MERGED BOARD (2026-11-13): move a story onto it, once. A story with
+ *  corkboard content keeps that (its sandbox-only cards are soft-deleted); a
+ *  sandbox story's cards stop being sandbox-only. */
+export async function mergeBoard(req: { projectId: string }, token: string): Promise<{ merged: boolean; already?: boolean; mode?: string; moved?: number; softDeleted?: number }> {
+  if (useMock) return Promise.resolve({ merged: true });
+  const result = await freshApiCall(apiPath!, { event: 'merge-board', ...req }, token);
+  if (!result.success) throw new Error(result.error || 'merge-board failed');
+  return (result.data?.body ?? result.data) as { merged: boolean };
+}
+
 export async function setCardColor(req: { projectId: string; userId: string; cardId: string; color: string; /** FIL-707: another set than the first */ setId?: string }, token: string): Promise<{ set: boolean }> {
   if (useMock) return Promise.resolve({ set: true });
   const result = await freshApiCall(apiPath!, { event: 'set-card-color', ...req }, token);

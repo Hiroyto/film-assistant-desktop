@@ -132,3 +132,39 @@ describe('webLayout', () => {
     expect(touching(pills)).toBe(0);
   });
 });
+
+test('a big cast in tiers: the web, supporting players clear of it and inside the board, the minor cast folded until opened', () => {
+  const { tieredWeb } = require('./sandboxRing');
+  const principals = Array.from({ length: 11 }, (_, i) => `p${i}`);
+  const supporting = Array.from({ length: 9 }, (_, i) => `s${i}`);
+  const minor = Array.from({ length: 14 }, (_, i) => `m${i}`);
+  const weight = new Map([...principals, ...supporting, ...minor].map((id, i) => [id, 100 - i]));
+  const ties = principals.slice(1).map((id) => ({ a: 'p0', b: id, lw: 80 }));
+  const args = { principals, supporting, minor, ties, weight, viewW: 1400, viewH: 800, w: 220, h: 112 };
+  const shut = tieredWeb({ ...args, minorOpen: false });
+  expect(shut.pos.size).toBe(20);
+  expect(shut.drawer).toMatchObject({ n: 14 });
+  const boxes = [...shut.pos.values()];
+  for (const p of boxes) { expect(p.x).toBeGreaterThanOrEqual(0); expect(p.x + 220).toBeLessThanOrEqual(1400); }
+  for (let i = 0; i < boxes.length; i++) for (let j = i + 1; j < boxes.length; j++) {
+    const a = boxes[i], b = boxes[j];
+    expect(Math.abs(a.x - b.x) < 220 && Math.abs(a.y - b.y) < 112).toBe(false);
+  }
+  for (const p of boxes) expect(p.y + 112).toBeLessThan(shut.drawer!.y);
+  const open = tieredWeb({ ...args, minorOpen: true });
+  expect(open.pos.size).toBe(34);
+  for (const id of minor) expect(open.pos.get(id)!.y).toBeGreaterThan(open.drawer!.y);
+});
+
+test('the web never runs past the board: a big ring grows taller, not wider', () => {
+  const { webLayout } = require('./sandboxRing');
+  const ids = Array.from({ length: 12 }, (_, i) => `c${i}`);
+  const weight = new Map(ids.map((id, i) => [id, 20 - i]));
+  const ties = ids.slice(1).map((id) => ({ a: 'c0', b: id, lw: 90 }));
+  for (const viewW of [1100, 1400]) {
+    const m = webLayout({ ids, ties, weight, viewW, viewH: 600, w: 220, h: 112 });
+    for (const p of m.values()) { expect(p.x).toBeGreaterThanOrEqual(0); expect(p.x + 220).toBeLessThanOrEqual(viewW); }
+    const boxes = [...m.values()];
+    for (let i = 0; i < boxes.length; i++) for (let j = i + 1; j < boxes.length; j++) expect(Math.abs(boxes[i].x - boxes[j].x) < 220 && Math.abs(boxes[i].y - boxes[j].y) < 112).toBe(false);
+  }
+});

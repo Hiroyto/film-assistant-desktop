@@ -1,4 +1,4 @@
-import React, { useState, useContext, useEffect, useCallback, useRef } from 'react';
+import React, { useState, useContext, useEffect, useCallback, useMemo, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { UserContext } from '../App';
 import { toast, Toaster } from 'react-hot-toast';
@@ -21,7 +21,8 @@ import { cacheDataToCanonical } from '../features/story-workspace/model/cacheDat
 import { worksFromLocal } from '../features/story-workspace/model/worksFromLocal';
 import { storyRepo } from '../data/local-db/repositories';
 import { flushPushNow } from '../data/desktop-lifecycle';
-import { useTour } from './Tour/useTour';
+import { stashImport } from '../lib/pendingImport';
+import { SandboxCoach, type CoachStep } from './Freeform/corkboard/sandboxTour';
 import { isWowSeen, markWowSeen } from './Freeform/corkboard/wowShared';
 
 /**
@@ -99,7 +100,6 @@ export function HomePage(props: HomePageProps) {
   } = useContext(UserContext);
 
   const navigate = useNavigate();
-  const { startTour, endTour } = useTour();
   // FIL-506 — first sign-in picks the writer up on the dashboard, welcomes them,
   // points at "Build Your Story", then hands off into the corkboard wow (a
   // per-user sandbox) with the sample prefilled + editable. Re-armed by clearing
@@ -111,6 +111,10 @@ export function HomePage(props: HomePageProps) {
   const onboardingBuildRef = useRef<null | (() => void)>(null);
   // General first-run welcome overlay (prompts to start the guided tour).
   const [showWowWelcome, setShowWowWelcome] = useState(false);
+  // The new story modal was opened by the first-run tour: it opens titled.
+  const [firstStory, setFirstStory] = useState(false);
+  // The tour's first step is up: the coach card on Start blank.
+  const [startCoach, setStartCoach] = useState(false);
 
   // ============================================================
   // LOCAL STATE
@@ -235,11 +239,14 @@ export function HomePage(props: HomePageProps) {
   // CREATE NEW STORY FROM BRAINSTORM
   // ============================================================
   const handleBuildStory = useCallback(() => {
-    // During the first-run tutorial, the Build button drives the wow sample,
-    // not the normal new-story modal.
+    // The first-run tour points at "Start blank" (Ben, 2026-11-16: this
+    // button is the path that carries the hero text, the tour must not
+    // compete with it). A writer who builds from their text instead has
+    // started on their own: the tour steps aside.
     if (onboardingBuildRef.current) {
-      onboardingBuildRef.current();
-      return;
+      onboardingBuildRef.current = null;
+      setStartCoach(false);
+      markWowSeen();
     }
     if (!canCreateStory()) return;
 
@@ -401,6 +408,9 @@ export function HomePage(props: HomePageProps) {
     secondaryGenre?: string;
     theme: string;
     workflow: 'outline' | 'freeform';
+    /** The modal's door: a blank board, or one built from `file`. */
+    start?: 'scratch' | 'import';
+    file?: File;
   };
 
   // Creates the story record then forks by workflow: outline → the structured
@@ -410,8 +420,11 @@ export function HomePage(props: HomePageProps) {
   // backend keyed by projectId === storyId; the work record carries the title
   // + workflow tag. The hero brainstorm text seeds the corkboard's braindump
   // dock via navigation state.
-  const handleJumpToOutline = useCallback(async (form: FormStoryData) => {
-    if (!canCreateStory()) return;
+  // Resolves true once the story is made and its page is opening, false when
+  // it was not made: the modal stays up on false, with what the writer
+  // entered (and the script they picked) still in it.
+  const handleJumpToOutline = useCallback(async (form: FormStoryData): Promise<boolean> => {
+    if (!canCreateStory()) return false;
 
     const timestamp = new Date().toLocaleString('en-US', {
       month: 'short',
@@ -439,15 +452,20 @@ export function HomePage(props: HomePageProps) {
       // (set by "Build Your Story"). "Start blank" / "+ New Story" leave it
       // empty, so they open a blank corkboard instead of inheriting the rotating
       // hero placeholder or leftover text. (Reading brainstormText was the bug.)
-      const seed = pendingBrainstormRef.current.trim();
+      // A story started from a script (the modal's import door) opens on the
+      // import, not on the hero text: the board picks the file up.
+      const importFile = form.start === 'import' ? form.file : undefined;
+      const seed = importFile ? '' : pendingBrainstormRef.current.trim();
       pendingBrainstormRef.current = '';
 
-      // Belt as well as braces (FIL-585): router state is the fast path, but
-      // it dies on a refresh and on any redirect that lands on the corkboard a
-      // second time — and the spark is the writer's FIRST sentence about their
-      // story. Park it under the story's own key too; the corkboard clears the
-      // key once it consumes it.
-      const parkSeed = (id: string) => {
+      // What the board picks up on arrival, parked under the story's FINAL id:
+      // the script picked in the modal (lib/pendingImport), or the brainstorm
+      // seed. Belt as well as braces for the seed (FIL-585): router state is
+      // the fast path, but it dies on a refresh and on any redirect that lands
+      // on the board a second time — and the spark is the writer's FIRST
+      // sentence about their story. The board clears the key once it consumes it.
+      const parkArrival = (id: string) => {
+        if (importFile) stashImport(id, importFile);
         if (!seed) return;
         try {
           sessionStorage.setItem(`ff-braindump-seed:${id}`, seed);
@@ -482,11 +500,12 @@ export function HomePage(props: HomePageProps) {
         } catch (e) {
           console.error('freeform local save failed', e);
         }
-        parkSeed(newStoryId);
+        parkArrival(newStoryId);
         navigate(`/freeform/${newStoryId}`, {
           state: { justCreated: true, ...(seed ? { braindump: seed } : null) },
         });
-        toast.success(`Created corkboard story: ${newData.title}`);
+        toast.success(`Created story: ${newData.title}`);
+        return true;
       } else {
         // Web: the works backend mints its OWN storyId (not returned by create),
         // so resolve it from the /user works list — otherwise the corkboard would
@@ -495,19 +514,20 @@ export function HomePage(props: HomePageProps) {
         try {
           const prevWorkKeys = new Set(Object.keys(user?.works ?? {}));
           const result = await createNewStory(newData);
-          if (result?.data?.statusCode !== 200) return; // limit error already surfaced
+          if (result?.data?.statusCode !== 200) return false; // limit error already surfaced
           const corkboardId = await resolveCreatedStoryId(newData.title, prevWorkKeys, newStoryId);
           markStoryWorkflow(corkboardId, 'freeform');
-          parkSeed(corkboardId);
+          parkArrival(corkboardId);
           navigate(`/freeform/${corkboardId}`, {
             state: { justCreated: true, ...(seed ? { braindump: seed } : null) },
           });
-          toast.success(`Created corkboard story: ${newData.title}`);
+          toast.success(`Created story: ${newData.title}`);
+          return true;
         } catch {
           /* create failed — error toast already shown by the mutation */
+          return false;
         }
       }
-      return;
     }
 
     setData(newData);
@@ -516,6 +536,7 @@ export function HomePage(props: HomePageProps) {
 
     navigate('/home');
     toast.success(`Created new story: ${newTitle}`);
+    return true;
   }, [
     canCreateStory,
     setData,
@@ -566,52 +587,6 @@ export function HomePage(props: HomePageProps) {
     box?.focus({ preventScroll: true });
   }, []);
 
-  // FIL-506 — create a REAL corkboard story for the wow sample so it's saved and
-  // shows up in the writer's grid (not a hidden sandbox), then hand off into it.
-  const startWowStory = useCallback(async () => {
-    const fallbackId = `story_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
-    const newData = {
-      title: 'My First Story',
-      storyId: fallbackId,
-      workflow: 'freeform' as const,
-      BRAINSTORM: '', M: '', T: '', G: '', CQ: '', SUM: '',
-      S1: '', S2: '', S3: '', S4: '', S5: '', S6: '', S7: '', S8: '', S9: '',
-    };
-    if (isLocalFirst()) {
-      // Local-first, like the freeform branch of handleJumpToOutline: the client
-      // id is canonical (SQLite key), so no server-minted id to resolve.
-      markStoryWorkflow(fallbackId, 'freeform');
-      try {
-        const userId = token?.payload['cognito:username'] as string;
-        await saveStory(cacheDataToCanonical(newData), userId, { forceImmediate: true });
-        const works = await worksFromLocal(userId);
-        setUser((prev: any) => (prev ? { ...prev, works } : prev));
-        // Registra a ownership no /works ANTES do corkboard ler o freeform (403).
-        await flushPushNow();
-      } catch (e) {
-        console.error('wow local save failed', e);
-      }
-      navigate(`/freeform/${fallbackId}`, { state: { justCreated: true, wow: true } });
-      return;
-    }
-    try {
-      toast.loading('Setting up your first story…', { id: 'wow-create' });
-      const prevWorkKeys = new Set(Object.keys(user?.works ?? {}));
-      const result = await createNewStory(newData);
-      toast.dismiss('wow-create');
-      if (result?.data?.statusCode !== 200) return; // limit error surfaced by the mutation
-      // The create response has no minted id — resolve it from the works list
-      // (see resolveCreatedStoryId / handleJumpToOutline) so the corkboard project
-      // == grid id and the braindump's graph isn't orphaned.
-      const serverStoryId = await resolveCreatedStoryId(newData.title, prevWorkKeys, fallbackId);
-      markStoryWorkflow(serverStoryId, 'freeform');
-      navigate(`/freeform/${serverStoryId}`, { state: { justCreated: true, wow: true } });
-    } catch {
-      toast.dismiss('wow-create');
-      /* create failed — error toast already shown by the mutation */
-    }
-  }, [createNewStory, navigate, user, resolveCreatedStoryId, token, setUser]);
-
   // First sign-in: show a general welcome overlay (prompts to start a tour).
   useEffect(() => {
     if (wowOnboardStartedRef.current) return;
@@ -621,30 +596,39 @@ export function HomePage(props: HomePageProps) {
     setShowWowWelcome(true);
   }, [token]);
 
-  // Accept the tour → coach the writer to click the real "Build Your Story"
-  // button (which is re-routed to the wow sample while onboarding is live).
+  // Accept the tour → coach the writer to click the real "Start blank"
+  // button, which opens the new story modal: its two doors (start from
+  // scratch, import your script) are the first choice of the tour, and the
+  // board walks whichever they take (Ben, 2026-11-16: the tour pulled him
+  // straight into a first story and The Matrix, past both doors).
   const beginWowTour = useCallback(() => {
     setShowWowWelcome(false);
-    onboardingBuildRef.current = () => { endTour(); startWowStory(); };
-    startTour(
-      [
-        {
-          id: 'wow-build',
-          selector: '[data-tour="build-story"]',
-          hideNext: true,
-          content: (
-            <div style={{ maxWidth: 280 }}>
-              <div style={{ fontWeight: 700, fontSize: 14 }}>Start here.</div>
-              <div style={{ marginTop: 6, fontSize: 13, lineHeight: 1.5 }}>
-                Click <strong>Build Your Story</strong> to begin. We'll walk you through your first one.
-              </div>
-            </div>
-          ),
-        },
-      ],
-      { lockScroll: false, onSkip: () => { onboardingBuildRef.current = null; markWowSeen(); } },
-    );
-  }, [startTour, endTour, startWowStory]);
+    onboardingBuildRef.current = () => {
+      onboardingBuildRef.current = null;
+      setStartCoach(false);
+      markWowSeen();
+      pendingBrainstormRef.current = '';
+      setFirstStory(true);
+      setOpenNewStory(true);
+    };
+    setStartCoach(true);
+  }, []);
+  // The tour's first step, in the board guide's own card (Ben, 2026-11-16:
+  // the whole tour should look like one thing): it rings Start blank and
+  // waits for the click.
+  const startCoachSteps = useMemo<CoachStep[]>(() => [{
+    id: 'start-blank',
+    target: () => document.querySelector('[data-tour="start-blank"]'),
+    title: 'Start here',
+    body: "Start from scratch or bring a script, and we'll walk you through the board.",
+    cue: 'Click Start blank to begin.',
+    actions: [],
+  }], []);
+  const endStartCoach = useCallback(() => {
+    onboardingBuildRef.current = null;
+    setStartCoach(false);
+    markWowSeen();
+  }, []);
 
   const skipWowTour = useCallback(() => {
     setShowWowWelcome(false);
@@ -712,9 +696,13 @@ export function HomePage(props: HomePageProps) {
 
       <NewStoryModal
         isOpen={openNewStory}
-        onClose={() => { setOpenNewStory(false); pendingBrainstormRef.current = ''; }}
+        onClose={() => { setOpenNewStory(false); setFirstStory(false); pendingBrainstormRef.current = ''; }}
+        initialTitle={firstStory ? 'My First Story' : undefined}
+        guide={firstStory}
         onSubmit={handleJumpToOutline}
       />
+
+      {startCoach && <SandboxCoach steps={startCoachSteps} dark onSkip={endStartCoach} />}
 
       {/* FIL-506 — general first-run welcome overlay → starts the guided tour. */}
       {showWowWelcome && (
@@ -731,40 +719,42 @@ export function HomePage(props: HomePageProps) {
             @keyframes wowWelcomeOverlayIn { from { opacity: 0; } to { opacity: 1; } }
             @keyframes wowWelcomeCardIn { from { opacity: 0; transform: translateY(14px) scale(0.97); } to { opacity: 1; transform: translateY(0) scale(1); } }
           `}</style>
+          {/* THE WELCOME CARD, in the landing's look (Ben, 2026-11-16: "doesn't
+              match our branding anymore"): the head mark, the display serif,
+              a calm dark card with no glow. It says what
+              the tour is now: the two ways in, then the board. */}
           <div
+            data-welcome-card
             style={{
-              width: 'min(560px, 92vw)', padding: '34px 34px 30px', borderRadius: 18,
-              background: 'linear-gradient(135deg,#1a1a1e 0%,#0e0e10 100%)',
-              border: '1px solid #ff6b3533', boxShadow: '0 0 40px #ff6b351f, 0 24px 70px rgba(0,0,0,0.6)',
-              color: '#fff', textAlign: 'center',
+              width: 'min(480px, 92vw)', padding: '36px 36px 26px', borderRadius: 14,
+              background: '#121214', border: '1px solid rgba(255,255,255,0.09)',
+              boxShadow: '0 24px 70px rgba(0,0,0,0.6)',
+              color: '#fff', textAlign: 'center', fontFamily: "'Inter', system-ui, sans-serif",
               animation: 'wowWelcomeCardIn 460ms cubic-bezier(0.16, 1, 0.3, 1) both',
             }}
           >
-            <div style={{ fontSize: 12, letterSpacing: 1.4, fontWeight: 700, color: '#ff6b35', textTransform: 'uppercase' }}>
-              Welcome
-            </div>
-            <h2 style={{ margin: '10px 0 8px', fontSize: 25, fontWeight: 700, lineHeight: 1.2 }}>
-              Welcome to filmassistant.io
+            <img src="/app-head-96.png" alt="" width={44} height={44} style={{ display: 'block', margin: '0 auto 18px', borderRadius: 10 }} />
+            <h2 style={{ margin: '0 0 10px', fontFamily: '"adobe-thai", Georgia, serif', fontSize: 34, fontWeight: 400, lineHeight: 1.1, letterSpacing: '-0.01em' }}>
+              Welcome to FilmAssistant
             </h2>
-            <p style={{ margin: '0 auto 26px', maxWidth: 420, fontSize: 14.5, lineHeight: 1.6, color: 'rgba(255,255,255,0.72)' }}>
-              Want a quick guided tour? We'll walk you through building your first story and working with the FilmAssistant Peer.
+            <p style={{ margin: '0 auto 26px', maxWidth: 360, fontSize: 14.5, lineHeight: 1.6, color: 'rgba(255,255,255,0.68)' }}>
+              Start from scratch or bring a script you have. We'll show you how your story lays out on the board.
             </p>
             <button
               onClick={beginWowTour}
+              data-welcome-start
               style={{
-                width: '100%', padding: '15px 18px', borderRadius: 13, border: 'none', cursor: 'pointer',
-                fontSize: 15, fontWeight: 700, color: '#1a1208',
-                background: 'linear-gradient(135deg, #ff6b35 0%, #ff8c42 100%)',
-                boxShadow: '0 0 22px #ff6b3555, 0 0 50px #ff6b3522', fontFamily: 'inherit',
+                width: '100%', padding: '13px 18px', borderRadius: 10, border: 'none', cursor: 'pointer',
+                fontSize: 14.5, fontWeight: 600, color: '#fff', background: '#ff6b35', fontFamily: 'inherit',
               }}
             >
-              Start the tour →
+              Start the tour
             </button>
             <button
               onClick={skipWowTour}
               style={{
-                marginTop: 14, background: 'none', border: 'none',
-                color: 'rgba(255,255,255,0.45)', fontSize: 12.5, cursor: 'pointer', fontFamily: 'inherit',
+                marginTop: 12, padding: '6px 10px', background: 'none', border: 'none',
+                color: 'rgba(255,255,255,0.5)', fontSize: 13, cursor: 'pointer', fontFamily: 'inherit',
               }}
             >
               Maybe later
@@ -850,7 +840,13 @@ export function HomePage(props: HomePageProps) {
 
               <button
                 className="btn-jump-outline"
-                onClick={() => { pendingBrainstormRef.current = ""; setOpenNewStory(true); }}
+                data-tour="start-blank"
+                onClick={() => {
+                  // The first-run tour is waiting on this click.
+                  if (onboardingBuildRef.current) { onboardingBuildRef.current(); return; }
+                  pendingBrainstormRef.current = "";
+                  setOpenNewStory(true);
+                }}
                 disabled={atStoryLimit}
               >
                 Start blank

@@ -219,3 +219,28 @@ export function beatPlaceAt(lineWithout: string[], index: number, isScene: (id: 
   for (let i = Math.min(index, lineWithout.length) - 1; i >= 0; i--) if (isScene(lineWithout[i])) return { after: lineWithout[i] };
   return {};
 }
+
+/**
+ * WHERE THE STORED BEATS DISAGREE WITH THE LINE (Ben, 2026-11-14: a scene
+ * after a beat on the line was not in that beat on the script). On the board a
+ * scene belongs to the beat before it (beatLine); everything else, the script
+ * first, reads the stored membership (CONTAINS). These are the writes that
+ * bring the stored membership in line: tag a scene into the beat it sits in,
+ * untag a scene that sits before every beat.
+ */
+export function beatDrift(scenesOf: Map<string, string[]>, line: string[], contains: Link[], beatIds: Set<string>): {
+  tag: Link[]; untag: Link[];
+} {
+  const stored = new Map<string, string>();
+  for (const c of contains) if (beatIds.has(c.from)) stored.set(c.to, c.from);
+  const onLine = new Map<string, string>();
+  scenesOf.forEach((scenes, beat) => { for (const s of scenes) onLine.set(s, beat); });
+  const tag: Link[] = []; const untag: Link[] = [];
+  for (const id of line) {
+    if (beatIds.has(id)) continue;
+    const want = onLine.get(id); const has = stored.get(id);
+    if (want && want !== has) tag.push({ from: want, to: id });
+    else if (!want && has) untag.push({ from: has, to: id });
+  }
+  return { tag, untag };
+}

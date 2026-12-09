@@ -35,6 +35,7 @@ import { SupersessionRequiredError, acceptArcSuggestion, answerStagedQuestion, s
 import { prefetchScriptData } from '../../lib/scriptPrefetch';
 import { markSeedProcessed, takeArrivalSeed } from '../../lib/brainstormSeed';
 import { ShareStoryDialog } from '../../components/widgets/ShareStoryDialog';
+import { SHARE_LINKS_ENABLED } from '../../lib/shareLinks';
 import { playPageWipe } from '../../lib/pageWipe';
 import { useCascadeEvents } from '../../lib/useCascadeEvents';
 import { countFreshDeltaEdges, loadStoredGraph, mergeGraphDelta, onGraphUpdate, saveStoredGraph, type GraphDelta } from '../../lib/localGraphStore';
@@ -157,6 +158,9 @@ export default function FreeformCorkboard() {
   const [data, setData] = useState<ListProjectEntitiesResponse | null>(null);
   const [layouts, setLayouts] = useState<Record<string, CardLayout>>({});
   useEffect(() => { layoutsRef.current = layouts; }, [layouts]);
+  // THE MERGED BOARD (2026-11-13): a story moved onto the sandbox has its board
+  // there; this one would show the same cards twice over.
+  useEffect(() => { if (data?.merged && storyId) routerNavigate(`/freeform/${storyId}/sandbox`, { replace: true }); }, [data?.merged, storyId, routerNavigate]);
   const [positions, setPositions] = useState<Record<string, Pos>>({});
   // In-board zoom via the CSS `zoom` property on the canvas — scales the whole
   // board (cards, connectors, containers) while normal page scroll still pans, so
@@ -6908,7 +6912,7 @@ export default function FreeformCorkboard() {
           onOpenQuestions={() => { panelAutoRef.current = false; setRightPanelOpen(true); }}
         />
       ) : undefined}
-      headerRight={storyId && auth && canRename ? (
+      headerRight={SHARE_LINKS_ENABLED && storyId && auth && canRename ? (
         <button
           type="button"
           data-tour="toolbar-share"
@@ -6925,7 +6929,7 @@ export default function FreeformCorkboard() {
       onOpenScript={storyId ? () => playPageWipe('right', () => routerNavigate(`/freeform/${storyId}/script`)) : undefined}
       onPrefetchScript={storyId && auth ? () => prefetchScriptData(storyId, auth.token) : undefined}
     >
-      {shareOpen && storyId && auth ? (
+      {SHARE_LINKS_ENABLED && shareOpen && storyId && auth ? (
         <ShareStoryDialog storyId={storyId} title={workTitle ?? ''} auth={auth} dark={theme === 'dark'} onClose={() => setShareOpen(false)} />
       ) : null}
       {isDesktop() && auth && storyId ? (

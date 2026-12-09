@@ -435,7 +435,8 @@ export function DemoTabStrip({ activeProjectId }: { activeProjectId?: string }) 
         return (
           <a
             key={t.projectId}
-            href={`/freeform/${t.projectId}`}
+            // A demo is the corkboard's (lib/boardRoute.ts): /freeform/:id is the sandbox now.
+            href={`/freeform/${t.projectId}/corkboard`}
             style={{
               display: 'inline-flex',
               flexDirection: 'column',

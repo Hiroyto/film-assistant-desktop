@@ -67,7 +67,7 @@ describe('a world entry opened', () => {
   it('takes a sticky by hand: the sticky in its head hangs a live one beside it (2026-10-22)', () => {
     const onAddSticky = jest.fn();
     const { container } = board({}, { focusId: 'world_tide', onSetWorldKind: () => {}, onAddSticky });
-    fireEvent.click(container.querySelector('[data-focus-card] [data-add-sticky]') as HTMLElement);
+    fireEvent.click(container.querySelector('[data-focus-chips] [data-add-sticky]') as HTMLElement);
     const live = container.querySelector('[data-focus-sticky="draft-sticky"] [data-inline-text]') as HTMLElement;
     expect(live).toBeTruthy();
     live.textContent = 'The count is kept in chalk on the harbour wall.';
@@ -149,3 +149,49 @@ describe('what a world entry touches is not shown on the cards (2026-10-22)', ()
   });
 });
 
+
+describe('an import woven into a board already laid out (2026-11-14)', () => {
+  it('its world cards land beside the scenes that establish them, its people beside theirs, and nothing on what is placed', () => {
+    const { itemSize } = require('./sandboxBoard');
+    const sc = (id: string) => ({ id, type: 'event', working_title: id, summary: 'A scene.', state: 'parked' });
+    const ents = [sc('s1'), sc('s2'), sc('s3'), { id: 'c1', type: 'character', working_name: 'Mara', state: 'parked' }] as any[];
+    const w1 = entry({ id: 'world_gate', touches: [], establishedIn: ['s2'] });
+    const w2 = entry({ id: 'world_seal', touches: [], establishedIn: ['s3'] });
+    const items = stageItemsFrom({ entities: ents, fragments: [], badges: [], precedes: [], world: [w1, w2] } as any);
+    const size = (id: string) => itemSize(items.find((x: any) => x.id === id));
+    // The scenes were woven in an earlier batch, far down the board.
+    const fixed: Record<string, any> = { s1: { x: 40, y: 900, ...size('s1') }, s2: { x: 420, y: 930, ...size('s2') }, s3: { x: 800, y: 960, ...size('s3') } };
+    const newIds = new Set(['world_gate', 'world_seal', 'c1']);
+    const at = templateLayout(items, ['s1', 's2', 's3'], [{ from: 's3', to: 'c1' }], 1440, { only: (it: any) => newIds.has(it.id), top: 1300, fixed });
+    expect(Object.keys(at).sort()).toEqual(['c1', 'world_gate', 'world_seal']);
+    const near = (id: string, s: string) => Math.hypot(at[id].x - fixed[s].x, at[id].y - fixed[s].y);
+    expect(near('world_gate', 's2')).toBeLessThan(520);
+    expect(near('world_seal', 's3')).toBeLessThan(520);
+    expect(near('c1', 's3')).toBeLessThan(560);
+    const boxes = [...Object.values(fixed), ...Object.entries(at).map(([id, p]) => ({ ...(p as any), ...size(id) }))] as any[];
+    for (let i = 0; i < boxes.length; i++) for (let j = i + 1; j < boxes.length; j++) {
+      const a = boxes[i], b = boxes[j];
+      expect(a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h).toBe(false);
+    }
+  });
+});
+
+describe('an import landing in batches (2026-11-15)', () => {
+  it('the second batch carries the weave on from the first, scene for scene where one pass would put them', () => {
+    const { itemSize } = require('./sandboxBoard');
+    const sc = (id: string) => ({ id, type: 'event', working_title: id, summary: 'A scene.', state: 'parked' });
+    const ids = Array.from({ length: 9 }, (_, i) => `s${i + 1}`);
+    const items = stageItemsFrom({ entities: ids.map(sc) as any[], fragments: [], badges: [], precedes: [], world: [] } as any);
+    const all = new Set(ids);
+    const onePass = templateLayout(items, ids, [], 1440, { only: (it: any) => all.has(it.id), top: 100, fixed: {}, weaveFrom: new Set() });
+    const first = new Set(ids.slice(0, 5));
+    const woven = new Set<string>();
+    const a = templateLayout(items, ids, [], 1440, { only: (it: any) => first.has(it.id), top: 100, fixed: {}, weaveFrom: woven });
+    Object.keys(a).forEach((id) => woven.add(id));
+    const fixed: Record<string, any> = {};
+    for (const [id, p] of Object.entries(a)) fixed[id] = { ...(p as any), ...itemSize(items.find((x: any) => x.id === id)) };
+    const rest = new Set(ids.slice(5));
+    const b = templateLayout(items, ids, [], 1440, { only: (it: any) => rest.has(it.id), top: 100, fixed, weaveFrom: woven });
+    for (const id of ids.slice(5)) expect(b[id]).toEqual(onePass[id]);
+  });
+});

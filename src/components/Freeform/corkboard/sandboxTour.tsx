@@ -19,7 +19,7 @@
 //    first (close the open card, show the subplots);
 //  - its card sits clear of the target and of what opened around it.
 
-import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 
 export const SANDBOX_TOUR_KEY = 'ff-sandbox-tour-seen';
@@ -47,6 +47,11 @@ export type CoachStep = {
   avoid?: () => Element[];
   /** Lit with the target, in a lighter ring (a subplot's scenes). */
   also?: () => Element[];
+  /** Left undimmed, with no ring: the whole board when the step is about a
+   *  view (Ben, 2026-11-18: "i want to be able to see the board"). The card
+   *  then sits in that board's top right corner, the same place for every
+   *  view step. */
+  open?: () => Element[];
   /** A short cue under the words when the step waits on a click. */
   cue?: string;
   /** The last step's choices. */
@@ -113,16 +118,22 @@ export function placeCard(target: Box | null, card: { w: number; h: number }, av
   const grid: Array<{ left: number; top: number }> = [];
   for (let y = M; y <= view.h - card.h - M; y += 40) for (let x = M; x <= view.w - card.w - M; x += 60) grid.push({ left: x, top: y });
   const far = grid.filter(clear);
-  return far.length ? best(far) : { left: view.w - card.w - M, top: view.h - card.h - M };
+  if (far.length) return best(far);
+  // Nowhere is clear at all: stay beside the target rather than fly to a corner.
+  const seen = beside.filter(inView);
+  return seen.length ? best(seen) : { left: view.w - card.w - M, top: view.h - card.h - M };
 }
 
-export function SandboxCoach({ steps, dark, onSkip, onStep }: { steps: CoachStep[]; dark: boolean; onSkip: () => void;
+export function SandboxCoach({ steps, dark, onSkip, onStep, startId }: { steps: CoachStep[]; dark: boolean; onSkip: () => void;
+  /** Pick the walk up at this step (a writer who left part way and came back). */
+  startId?: string;
   /** Told each step as it starts (the page marks the guide seen once the film lands). */
   onStep?: (id: string) => void }) {
-  const [i, setI] = useState(0);
+  const [i, setI] = useState(() => Math.max(0, startId ? steps.findIndex((x) => x.id === startId) : 0));
   const step = steps[Math.min(i, steps.length - 1)];
   const [ring, setRing] = useState<Box | null>(null);
   const [lit, setLit] = useState<Box[]>([]);
+  const [open, setOpen] = useState<Box[]>([]);
   const [pos, setPos] = useState<{ left: number; top: number } | null>(null);
   const cardRef = useRef<HTMLDivElement | null>(null);
   const moved = useRef(false);
@@ -134,8 +145,17 @@ export function SandboxCoach({ steps, dark, onSkip, onStep }: { steps: CoachStep
     const shown = (b: Box) => b.width > 0 && b.top < window.innerHeight && b.top + b.height > 0 && b.left < window.innerWidth && b.left + b.width > 0;
     const also = (step.also?.() ?? []).map(boxOf).filter(shown);
     setLit(also);
+    setOpen((step.open?.() ?? []).map(boxOf).filter(shown));
     const c = cardRef.current;
     const size = { w: c?.offsetWidth || CARD_W, h: c?.offsetHeight || 160 };
+    // A view step's card has one fixed place, the board's top right corner:
+    // nothing to work out and nothing to wait for, so it does not move from
+    // one view to the next and Next stays under the pointer.
+    const boardBox = step.open?.()[0] ? boxOf(step.open()[0]) : null;
+    if (boardBox && boardBox.width > 0) {
+      setPos({ left: Math.round(Math.max(16, boardBox.left + boardBox.width - size.w - 18)), top: Math.round(Math.max(16, boardBox.top + 16)) });
+      return;
+    }
     const all = (sel: string) => [...document.querySelectorAll(sel)].map(boxOf).filter(shown);
     const avoid = (step.avoid?.() ?? []).map(boxOf).filter((b) => b.width > 0);
     // The card stays off the lit scenes too, as hard as off the toolbar.
@@ -144,23 +164,105 @@ export function SandboxCoach({ steps, dark, onSkip, onStep }: { steps: CoachStep
     setPos(placeCard(t, size, avoid, { w: window.innerWidth, h: window.innerHeight }, keep, cards));
   }, [step]);
 
-  // A step starts: set the board up, bring the target into view, and measure
-  // as the board settles (cards ease into place over most of a second).
+  // A step starts: set the board up, bring the target into view, and place
+  // the card ONCE, when what it points at has stopped moving (Ben,
+  // 2026-11-16: "laggy and jumpy"; measured on The Matrix, the card was
+  // re-placed up to 12 times in a step, chasing cards that ease into place
+  // over most of a second). The target is sampled every 100ms; the ring and
+  // card are set when three samples agree, and again only if it moves off and
+  // settles somewhere new. Until then the card keeps its last place and the
+  // ring is off, so the card makes one glide per step.
   useEffect(() => {
     moved.current = false;
-    setPos(null);
+    // A VIEW STEP IS ONE MOVE (Ben, 2026-11-18: "still jumpy... the orange
+    // highlight is missing at first then re-calculating and moving again").
+    // It used to go through the same settle loop as a card step, which waits
+    // on everything it tracks and then corrects itself in the open. A view
+    // step needs none of that: the board is lit and the card is in its fixed
+    // corner at once, and the ring rides the button for the third of a second
+    // the switcher's pill takes to resize, frame by frame, instead of being
+    // placed, lost and placed again.
+    if (step.open) {
+      setLit([]);
+      onStep?.(step.id);
+      step.prepare?.();
+      // Not measured here: the step has only just asked for its view, and the
+      // page has not drawn it yet. The first frame after is the first true one.
+      let first = true;
+      let raf = 0;
+      // The board's own box changes too as a view comes in (the Scenes grid
+      // is a different height from the board): the hole follows it the same
+      // way, or the spotlight opens at the old height and snaps (Ben,
+      // 2026-11-18: "starts at half the screen height then jumps back").
+      const until = Date.now() + 1200;
+      let lastSig = '';
+      let lastOpen = '';
+      const sigOfBox = (b: Box) => `${Math.round(b.left)},${Math.round(b.top)},${Math.round(b.width)},${Math.round(b.height)}`;
+      const follow = () => {
+        if (first) { first = false; measure(); }
+        const el = step.target?.() ?? null;
+        if (el) { const b = boxOf(el); const sig = sigOfBox(b); if (sig !== lastSig) { lastSig = sig; setRing(b); } }
+        const boxes = (step.open?.() ?? []).map(boxOf).filter((b) => b.width > 0);
+        const os = boxes.map(sigOfBox).join('|');
+        if (os !== lastOpen) { lastOpen = os; setOpen(boxes); }
+        if (Date.now() < until) raf = window.requestAnimationFrame(follow);
+      };
+      raf = window.requestAnimationFrame(follow);
+      // Where no frames run (a hidden tab), land once the view has come in.
+      const soon = window.setTimeout(() => { if (first) { first = false; measure(); } }, 120);
+      const end = window.setTimeout(measure, 900);
+      return () => { window.cancelAnimationFrame(raf); window.clearTimeout(soon); window.clearTimeout(end); };
+    }
+    // A CARD STEP: THE RING RIDES ITS TARGET FROM THE FIRST FRAME (Ben,
+    // 2026-11-18: "an obvious delay and recalculation before the orange
+    // highlights come up"). It used to wait, ring off, for three samples a
+    // tenth of a second apart to agree, which for a card easing open is the
+    // best part of a second with nothing lit; and the card had already been
+    // moved once at the step change, against the board as it was BEFORE the
+    // step set it up, so it moved twice. Now the ring is on the target as soon
+    // as there is one and follows it as it eases into place, and the card
+    // makes one move, when the target and what it must keep clear of have
+    // been still for a moment.
+    setRing(null);
+    setLit([]);
+    setOpen([]);
     onStep?.(step.id);
     step.prepare?.();
-    const timers = [0, 120, 400, 800, 1300].map((ms) => window.setTimeout(() => {
-      const el = step.target?.();
+    const boxSig = (b: Box) => `${Math.round(b.left)},${Math.round(b.top)},${Math.round(b.width)},${Math.round(b.height)}`;
+    const onScreen = (b: Box) => b.width > 0 && b.top < window.innerHeight && b.top + b.height > 0 && b.left < window.innerWidth && b.left + b.width > 0;
+    const t0 = Date.now();
+    let ringSig = '';
+    let litSig = '';
+    let allSig = '';
+    let stillSince = t0;
+    let placedSig: string | null = null;
+    let raf = 0;
+    let done = false;
+    const STILL_MS = 140;
+    const tick = () => {
+      if (done) return;
+      const now = Date.now();
+      const el = step.target?.() ?? null;
       if (el && !moved.current && !wholeInView(el)) { moved.current = true; try { el.scrollIntoView({ block: 'center', inline: 'nearest' }); } catch { /* jsdom */ } }
-      measure();
-    }, ms));
-    return () => timers.forEach((t) => window.clearTimeout(t));
+      const b = el ? boxOf(el) : null;
+      const rs = b ? boxSig(b) : '-';
+      if (rs !== ringSig) { ringSig = rs; setRing(b); }
+      const also = (step.also?.() ?? []).map(boxOf).filter(onScreen);
+      const ls = also.map(boxSig).join('|');
+      if (ls !== litSig) { litSig = ls; setLit(also); }
+      const sig = `${rs}#${ls}#${(step.avoid?.() ?? []).map((x) => boxSig(boxOf(x))).join('|')}`;
+      if (sig !== allSig) { allSig = sig; stillSince = now; }
+      // Still for a moment, and not already placed for this arrangement: the card's one move.
+      if ((el && now - stillSince >= STILL_MS && placedSig !== sig) || (placedSig === null && now - t0 >= 1800)) { placedSig = sig; measure(); }
+      if (now - t0 >= 4000) { done = true; window.clearInterval(iv); }
+    };
+    const frame = () => { tick(); if (!done) raf = window.requestAnimationFrame(frame); };
+    raf = window.requestAnimationFrame(frame);
+    // Where no frames run (a hidden tab), a slow beat does the same work.
+    const iv = window.setInterval(tick, 100);
+    return () => { done = true; window.cancelAnimationFrame(raf); window.clearInterval(iv); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [i]);
-  useLayoutEffect(() => { if (pos) measure(); /* the card's own height may change with the step */ // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [step.id]);
   useEffect(() => {
     let t = 0;
     const later = () => { window.clearTimeout(t); t = window.setTimeout(measure, 60); };
@@ -191,7 +293,7 @@ export function SandboxCoach({ steps, dark, onSkip, onStep }: { steps: CoachStep
       {/* THE SPOTLIGHT (Ben: "still not standing out enough"): the rest of
           the screen dims around a cutout, one shadow and no blur, and clicks
           still go through. */}
-      {ring && lit.length ? (
+      {ring && (lit.length || open.length) ? (
         // Several things lit at once (a subplot and its scenes): one dim with
         // a hole for each, the target in the full ring, the rest lighter.
         <>
@@ -200,6 +302,7 @@ export function SandboxCoach({ steps, dark, onSkip, onStep }: { steps: CoachStep
               <mask id="ff-coach-holes">
                 <rect x="0" y="0" width="100%" height="100%" fill="#fff" />
                 {[ring, ...lit].map((b, k) => <rect key={k} x={b.left - 8} y={b.top - 8} width={b.width + 16} height={b.height + 16} rx={12} fill="#000" />)}
+                {open.map((b, k) => <rect key={`o${k}`} x={b.left} y={b.top} width={b.width} height={b.height} rx={10} fill="#000" />)}
               </mask>
             </defs>
             <rect x="0" y="0" width="100%" height="100%" fill={dark ? 'rgba(0,0,0,.55)' : 'rgba(30,24,14,.38)'} mask="url(#ff-coach-holes)" />
@@ -208,10 +311,14 @@ export function SandboxCoach({ steps, dark, onSkip, onStep }: { steps: CoachStep
           {lit.map((b, k) => <div key={k} data-coach-also aria-hidden style={{ position: 'fixed', left: b.left - 8, top: b.top - 8, width: b.width + 16, height: b.height + 16, borderRadius: 12, border: `2px dashed ${ACCENT}`, pointerEvents: 'none', zIndex: 9000 }} />)}
         </>
       ) : ring ? (
-        <div data-coach-ring aria-hidden style={{ position: 'fixed', left: ring.left - 8, top: ring.top - 8, width: ring.width + 16, height: ring.height + 16, borderRadius: 12, border: `2.5px solid ${ACCENT}`, pointerEvents: 'none', zIndex: 9000,
-          boxShadow: `0 0 0 4px rgba(255,107,53,.22), 0 0 0 9999px ${dark ? 'rgba(0,0,0,.55)' : 'rgba(30,24,14,.38)'}`, transition: 'left 200ms ease, top 200ms ease, width 200ms ease, height 200ms ease' }} />
+        // Its own element (key): reusing the dim's would glide the ring in
+        // from the top left corner each step.
+        // No transition: the ring follows its target frame by frame, and easing
+        // toward a moving thing would only trail it.
+        <div key="ring" data-coach-ring aria-hidden style={{ position: 'fixed', left: ring.left - 8, top: ring.top - 8, width: ring.width + 16, height: ring.height + 16, borderRadius: 12, border: `2.5px solid ${ACCENT}`, pointerEvents: 'none', zIndex: 9000,
+          boxShadow: `0 0 0 4px rgba(255,107,53,.22), 0 0 0 9999px ${dark ? 'rgba(0,0,0,.55)' : 'rgba(30,24,14,.38)'}` }} />
       ) : (
-        <div data-coach-dim aria-hidden style={{ position: 'fixed', inset: 0, pointerEvents: 'none', zIndex: 9000, background: dark ? 'rgba(0,0,0,.55)' : 'rgba(30,24,14,.38)' }} />
+        <div key="dim" data-coach-dim aria-hidden style={{ position: 'fixed', inset: 0, pointerEvents: 'none', zIndex: 9000, background: dark ? 'rgba(0,0,0,.55)' : 'rgba(30,24,14,.38)' }} />
       )}
       <div
         ref={cardRef} data-coach-card={step.id} role="dialog" aria-label={step.title}
@@ -244,6 +351,8 @@ export function SandboxCoach({ steps, dark, onSkip, onStep }: { steps: CoachStep
   );
 }
 
+export type TourView = 'board' | 'scenes' | 'characters' | 'world';
+
 /** The Matrix walk. `api` is what the steps need from the page. Every step
  *  moves on with Next and the guide does the clicking (Ben, 2026-11-08: "it
  *  should be an easy next button on the modal, not forcing me to click in");
@@ -255,6 +364,8 @@ export function sandboxTourSteps(api: {
   closeCard: () => void;
   openSubplot: (name: string) => void;
   showScenes: (on: boolean) => void;
+  /** Turn the board to a view, the way the toolbar's switcher does. */
+  showView: (view: TourView) => void;
   clearTemplate: () => void;
   finish: () => void;
 }): CoachStep[] {
@@ -301,15 +412,136 @@ export function sandboxTourSteps(api: {
       body: 'Neo and Trinity is a thread across the film. Open one and the scenes where it moves light up on the board.',
     },
     {
-      id: 'scenes', prepare: () => api.showScenes(true), target: () => q('[data-scenes-toggle]') ?? q('[data-tour="sbx-scenes"]'),
+      id: 'scenes', prepare: () => api.showScenes(true), target: () => q('[data-scenes-toggle]') ?? q('[data-tour="sbx-scenes"]'), open: boardOf,
       title: 'The whole film, in order',
-      body: 'Scenes lines everything up in story order: as a grid, in columns by act, or on a timeline. Home brings the board back.',
+      body: 'Scenes lines everything up in story order: as a grid, in columns by act, or on a timeline. Board brings the board back.',
+    },
+    // THE OTHER TWO VIEWS (Ben, 2026-11-18): the walk turns the board to each,
+    // the way Scenes is shown, and points at its place in the switcher.
+    {
+      id: 'characters', prepare: () => api.showView('characters'), target: () => q('[data-tour="sbx-characters"]'), open: boardOf,
+      title: 'The people, and how they are tied',
+      body: 'Characters shows the cast alone. A line joins two who are tied, with the tie named on it. Drag one onto another to tie them yourself.',
     },
     {
-      id: 'yours', prepare: () => api.showScenes(false),
+      id: 'world', prepare: () => api.showView('world'), target: () => q('[data-tour="sbx-world"]'), open: boardOf,
+      title: 'What the story stands on',
+      body: 'World shows what is true in this story, a column per kind: its settings, rules, history and factions. Click a World card to change it or what kind it is.',
+    },
+    braindumpStep(() => api.showView('board')),
+    {
+      id: 'yours', prepare: () => api.showView('board'),
       title: 'Now start your own',
       body: 'That is the board. Clear The Matrix and begin your own story right here.',
       actions: [{ label: 'Clear The Matrix', primary: true, run: () => { api.finish(); api.clearTemplate(); } }],
     },
   ];
+}
+
+const boardOf = () => [...document.querySelectorAll('[data-board-view]')];
+/** WHERE A WALK PICKS UP (Ben, 2026-11-18: "should pick up where i left off").
+ *  The page saves the step a walk is on; a writer who leaves part way (the
+ *  walk itself sends them to Script) comes back to the same walk, not to
+ *  nothing and not to step one. Left on the step that points at Script, they
+ *  have been there: the walk goes on from the step after it. The first step
+ *  of the Matrix walk only opens the film, so a walk left there starts over
+ *  the usual way. */
+export const TOUR_AT_KEY = (storyId: string) => `ff-sandbox-tour-at#${storyId}`;
+export function saveTourAt(storyId: string, kind: 'matrix' | 'import', id: string): void {
+  try { localStorage.setItem(TOUR_AT_KEY(storyId), JSON.stringify({ kind, id })); } catch { /* this session only */ }
+}
+export function clearTourAt(storyId: string): void {
+  try { localStorage.removeItem(TOUR_AT_KEY(storyId)); } catch { /* nothing kept */ }
+}
+export function resumeTourAt(storyId: string, ids: { matrix: string[]; import: string[] }): { kind: 'matrix' | 'import'; id: string } | null {
+  let saved: any = null;
+  try { saved = JSON.parse(localStorage.getItem(TOUR_AT_KEY(storyId)) ?? 'null'); } catch { saved = null; }
+  if (!saved || (saved.kind !== 'matrix' && saved.kind !== 'import') || typeof saved.id !== 'string') return null;
+  const list = ids[saved.kind as 'matrix' | 'import'];
+  let k = list.indexOf(saved.id);
+  if (k < 0 || saved.id === 'template') return null;
+  if (saved.id === 'import-script' && k + 1 < list.length) k += 1;
+  return { kind: saved.kind, id: list[k] };
+}
+
+/** THE BRAINDUMP STEP, the same words on both walks (Ben, 2026-11-17): it
+ *  points at the toolbar's Braindump, the main way a board gets filled. */
+export function braindumpStep(prepare?: () => void): CoachStep {
+  return {
+    id: 'braindump', target: () => document.querySelector('[data-tour="sbx-braindump"]'), prepare,
+    title: 'Braindump whatever you have',
+    body: 'An outline, some notes, a few lines. Write it the way it comes and it lands on this board as stickies and cards.',
+  };
+}
+
+/** THE WALK AFTER AN IMPORT (Ben, 2026-11-15: the new story modal has two
+ *  doors, and a writer who came in through "Import your script" is shown
+ *  round their own board, not The Matrix). It starts when the import ends, on
+ *  the cards the script made. Every step moves on with Next. The steps are
+ *  built from what the import made (`has`): a script that gave no beats gets
+ *  no beat step, and one that gave no World cards is told where they go
+ *  instead of being told they were found. */
+export function importTourSteps(api: {
+  openCard: (id: string) => void;
+  closeCard: () => void;
+  showScenes: (on: boolean) => void;
+  showView: (view: TourView) => void;
+  finish: () => void;
+}, has: { beats: boolean; world: boolean } = { beats: true, world: true }): CoachStep[] {
+  const q = (s: string) => document.querySelector(s);
+  const scenes = () => [...document.querySelectorAll('[data-stage-item^="evt_"]')];
+  const firstScene = () => scenes().find((el) => el.querySelector('[data-order-no]')?.textContent?.trim() === '1') ?? scenes()[0] ?? null;
+  const around = () => [...document.querySelectorAll('[data-focus-card], [data-focus-chips], [data-focus-satellite], [data-focus-ghost]')];
+  const openFirst = () => { const id = firstScene()?.getAttribute('data-stage-item'); if (id) api.openCard(id); };
+  const steps: CoachStep[] = [
+    {
+      id: 'import-scene', target: firstScene, prepare: () => { api.showScenes(false); api.closeCard(); },
+      title: 'Your script, as scenes on a line',
+      body: 'Every scene in your script is a card, and the line joins them in story order. This is where yours opens.',
+    },
+    {
+      id: 'import-beat', target: () => q('[data-beat-tab]')?.closest('[data-stage-item]') ?? q('[data-beat]'), prepare: api.closeCard,
+      title: 'Beats are tabs on the line',
+      body: 'Every scene after a beat belongs to it, up to the next. These came from reading your pages; rename one, move it, or add your own.',
+    },
+    {
+      id: 'import-cast', target: () => q('[data-focus-slide="cast"]'), avoid: around,
+      also: () => [...document.querySelectorAll('[data-focus-member], [data-focus-satellite]')],
+      prepare: () => { if (!q('[data-focus-card]')) openFirst(); window.setTimeout(() => (q('[data-focus-slide="cast"]') as HTMLElement | null)?.click(), 150); },
+      title: 'Open a scene and its people gather round',
+      body: 'Cast shows who is in the scene. A thought about the scene goes beside it as a sticky.',
+    },
+    // The same Scenes step the Matrix walk has (Ben, 2026-11-18: it was
+    // missing from this walk).
+    {
+      id: 'import-scenes', prepare: () => { api.closeCard(); api.showView('scenes'); }, target: () => q('[data-scenes-toggle]') ?? q('[data-tour="sbx-scenes"]'), open: boardOf,
+      title: 'The whole script, in order',
+      body: 'Scenes lines everything up in story order: as a grid, in columns by beat, or on a timeline. Board brings the board back.',
+    },
+    {
+      id: 'import-characters', target: () => q('[data-tour="sbx-characters"]'), open: boardOf, prepare: () => { api.closeCard(); api.showView('characters'); },
+      title: 'Everyone your script names',
+      body: 'Characters shows the whole cast, the leads at the center and the rest around them. A line joins two who are tied.',
+    },
+    {
+      id: 'import-world', target: () => q('[data-tour="sbx-world"]'), open: boardOf, prepare: () => api.showView('world'),
+      title: 'What your story rests on',
+      body: has.world
+        ? 'World cards hold the rules, history and factions found in your pages. Open one to see the script line it comes from.'
+        : 'World cards hold the rules, history and factions a story rests on. None were found in your pages yet; this is where they go when you add one.',
+    },
+    {
+      id: 'import-script', target: () => q('[data-script-open]'), prepare: () => api.showView('board'),
+      title: 'Your pages are here too',
+      body: 'Script opens the screenplay itself. The board and the pages are the same story, and a short walk there shows you round the pages.',
+    },
+    braindumpStep(),
+    {
+      id: 'import-yours',
+      title: 'It is your board now',
+      body: 'Move cards, add a scene, and keep writing.',
+      actions: [{ label: 'Start working', primary: true, run: api.finish }],
+    },
+  ];
+  return has.beats ? steps : steps.filter((s) => s.id !== 'import-beat');
 }

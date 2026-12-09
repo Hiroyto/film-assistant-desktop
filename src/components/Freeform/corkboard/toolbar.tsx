@@ -1,5 +1,5 @@
 // components/Freeform/corkboard/toolbar.tsx — split out of freeform-corkboard.tsx (FIL-496).
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useRef } from 'react';
 import { hexToRgba } from '../../../components/Freeform/entityColors';
 import { BALL_H, BALL_W, type Pos } from './constants';
 import { useThemeMode } from './theme';
@@ -118,6 +118,84 @@ const tint = (hex: string, pct: number) => mapHex(hex, (v) => v + ((255 - v) * p
 function createGradient(accent: string, pressed: boolean): string {
   const base = pressed ? darken(accent, 8) : accent;
   return `linear-gradient(135deg, ${base} 0%, ${tint(base, 16)} 100%)`;
+}
+
+/** THE VIEWS ARE ONE SWITCH (Ben, 2026-11-18, after Otavio: the view buttons
+ *  sat in a row with New, Braindump and Import, which write to the story,
+ *  and read as seven of the same thing). One control with one position lit,
+ *  set apart in the middle of the bar. The lit one is the ink fill a pressed
+ *  paper button had (FIL-704: on must read as on). `compact` keeps the lit
+ *  view's name and folds the rest to their icons, for a narrow window. */
+const SLIDE = '280ms cubic-bezier(0.32, 0.72, 0, 1)';
+/** A view's own controls, eased open to their measured width and shut to none. */
+function ExtraSlide({ open, children }: { open: boolean; children: React.ReactNode }) {
+  const inner = useRef<HTMLSpanElement>(null);
+  const [w, setW] = useState(0);
+  useLayoutEffect(() => { if (inner.current) setW(inner.current.offsetWidth); });
+  return (
+    <span aria-hidden={!open} {...(open ? {} : ({ inert: '' } as any))}
+      style={{ display: 'inline-flex', overflow: 'hidden', width: open ? w + 2 : 0, opacity: open ? 1 : 0,
+        transition: `width ${SLIDE}, opacity ${open ? '220ms ease-out 60ms' : '120ms ease-out'}` }}>
+      <span ref={inner} style={{ display: 'inline-flex', flexShrink: 0, paddingLeft: 2 }}>{children}</span>
+    </span>
+  );
+}
+
+export interface ViewChoice {
+  id: string;
+  label: string;
+  icon: React.ReactNode;
+  active: boolean;
+  onClick: () => void;
+  title?: string;
+  tourId?: string;
+  /** Extra attributes on the lit segment (the tour's older anchor for Scenes). */
+  attrs?: Record<string, string>;
+  /** Controls that belong to this view, shown inside its segment while it is
+   *  lit (the Scenes view's layouts); the pill grows to hold them. */
+  extra?: React.ReactNode;
+}
+export function ViewSwitcher({ views, compact }: { views: ViewChoice[]; compact?: boolean }) {
+  const dark = useThemeMode() === 'dark';
+  const [hover, setHover] = useState<string | null>(null);
+  return (
+    <span role="group" aria-label="View" data-view-switcher
+      style={{ display: 'inline-flex', alignItems: 'center', gap: 2, padding: 3, borderRadius: 9, flexShrink: 0,
+        // Dark: the well the views sit in is a hint of deep blue, top to
+        // bottom, a shade off the bar (Ben, 2026-11-18); the bar itself stays neutral.
+        background: dark ? 'linear-gradient(180deg, #080b14 0%, #0d1322 100%)' : '#f3efe6', border: `1px solid ${dark ? '#1b2336' : '#e6dfd2'}` }}>
+      {views.map((v) => {
+        const folded = !!compact && !v.active;
+        const over = hover === v.id && !v.active;
+        const lit = dark ? '#d8d8de' : '#3d3f45';
+        const btn = (
+          <button key={v.id} type="button" data-tour={v.tourId} data-view={v.id} {...(v.extra ? {} : (v.attrs ?? {}))}
+            aria-pressed={v.active} aria-label={folded ? v.label : undefined} title={v.title} onClick={v.onClick}
+            onMouseEnter={() => setHover(v.id)} onMouseLeave={() => setHover((h) => (h === v.id ? null : h))}
+            style={{ display: 'inline-flex', alignItems: 'center', gap: 6, height: 28, padding: folded ? '0 9px' : '0 12px', border: 'none', borderRadius: 6, cursor: 'pointer',
+              fontFamily: 'system-ui, sans-serif', fontSize: 12.5, fontWeight: v.active ? 700 : 600, letterSpacing: 0.1, whiteSpace: 'nowrap',
+              background: v.active ? lit : over ? (dark ? '#222227' : '#e9e3d6') : 'transparent',
+              color: v.active ? (dark ? '#16161a' : '#fff') : dark ? '#b4b4bd' : '#5a5648',
+              transition: 'background 120ms ease-out, color 120ms ease-out' }}>
+            <span style={{ fontSize: 13, lineHeight: 1 }}>{v.icon}</span>
+            {folded ? null : v.label}
+          </button>
+        );
+        // The lit view's own controls ride in its segment: one ink block that
+        // slides open and shut (Ben, 2026-11-18: "much more smoothly"). They
+        // stay mounted, clipped to nothing, so the width can ease both ways.
+        if (!v.extra) return btn;
+        return (
+          <span key={v.id} {...(v.attrs ?? {})}
+            style={{ display: 'inline-flex', alignItems: 'center', borderRadius: 6, background: v.active ? lit : 'transparent',
+              paddingRight: v.active ? 3 : 0, transition: `background 220ms ease-out, padding-right ${SLIDE}` }}>
+            {btn}
+            <ExtraSlide open={v.active}>{v.extra}</ExtraSlide>
+          </span>
+        );
+      })}
+    </span>
+  );
 }
 
 export function ToolbarButton({

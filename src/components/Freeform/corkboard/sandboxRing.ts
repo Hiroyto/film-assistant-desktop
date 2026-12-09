@@ -2,6 +2,8 @@
 // the Characters web, and where a tie's label goes on its line. Pure, so the
 // layouts can be checked at any window size and any number of ties.
 
+import { RING_ASPECT } from './characterTiers';
+
 export type Pos = { x: number; y: number };
 export type Rect = { x: number; y: number; w: number; h: number };
 
@@ -197,9 +199,11 @@ export function webLayout(o: { ids: string[]; ties: Array<{ a: string; b: string
   const ranked = [...o.ids].sort((a, b) => (o.weight.get(b) ?? 0) - (o.weight.get(a) ?? 0) || a.localeCompare(b));
   const ring = ranked.slice(1);
   const n = ring.length;
-  let rx = Math.max(340, (n * (w + 70)) / (2 * Math.PI));
+  // Never wider than the board (Ben, 2026-11-14: Sam ran off its right
+  // edge): past the width the ring grows taller instead, and the board scrolls.
+  const rxRoom = Math.max(w / 2 + 40, o.viewW / 2 - w / 2 - 24);
+  let rx = Math.min(rxRoom, Math.max(340, (n * (w + 70)) / (2 * Math.PI)));
   let ry = Math.min(rx, Math.max(190, (o.viewH - 96 - h) / 2));
-  const rxRoom = Math.max(rx, o.viewW / 2 - w / 2 - 24);
   const spots = () => Array.from({ length: n }, (_, i) => {
     const th = -Math.PI / 2 + (i / Math.max(1, n)) * Math.PI * 2;
     return { x: rx * Math.cos(th), y: ry * Math.sin(th) };
@@ -213,7 +217,7 @@ export function webLayout(o: { ids: string[]; ties: Array<{ a: string; b: string
   };
   // Wider while the view has room side to side, then deeper as well.
   for (let k = 0; k < 60 && !apart(spots()); k++) {
-    if (rx * 1.05 <= rxRoom) rx *= 1.05; else { rx *= 1.05; ry = Math.min(rx, ry * 1.05); }
+    if (rx * 1.05 <= rxRoom) rx *= 1.05; else ry *= 1.05;
   }
   const ties = o.ties.filter((t) => t.a !== t.b && ranked.includes(t.a) && ranked.includes(t.b));
   // Judged around the middle card at 0,0: lines under a third card, labels
@@ -351,4 +355,66 @@ export function unfoldAround(parents: Array<{ rect: Rect; items: Array<{ key: st
     }
   }
   return out;
+}
+
+/**
+ * THE TIERED WEB (Ben, 2026-11-14: an imported Casablanca made the Characters
+ * view "almost unusable"; the master's tiers, characterTiers.ts). The
+ * principals make the web (webLayout, the heaviest in the middle). The
+ * supporting players ring it, half a step round, when that ring fits the
+ * board's width; otherwise they sit in rows under the web. Everyone else
+ * folds into a Minor cast drawer under that, dealt out as rows when opened.
+ * The board has no zoom, so nothing here is allowed to run off its width.
+ */
+export function tieredWeb(o: {
+  principals: string[]; supporting: string[]; minor: string[]; minorOpen: boolean;
+  ties: Array<{ a: string; b: string; lw?: number }>; weight: Map<string, number>;
+  viewW: number; viewH: number; w: number; h: number;
+}): { pos: Map<string, Pos>; supportingHead: Pos | null; drawer: (Pos & { n: number }) | null } {
+  const { w, h } = o;
+  const gap = 24;
+  const inCore = new Set(o.principals);
+  const core = webLayout({ ids: o.principals, ties: o.ties.filter((t) => inCore.has(t.a) && inCore.has(t.b)), weight: o.weight, viewW: o.viewW, viewH: o.viewH, w, h });
+  const pos = new Map(core);
+  const pts = [...core.values()];
+  const box = pts.length
+    ? { x0: Math.min(...pts.map((p) => p.x)), x1: Math.max(...pts.map((p) => p.x)) + w, y0: Math.min(...pts.map((p) => p.y)), y1: Math.max(...pts.map((p) => p.y)) + h }
+    : { x0: o.viewW / 2 - w / 2, x1: o.viewW / 2 + w / 2, y0: 48, y1: 48 };
+  let bottom = box.y1;
+  let supportingHead: Pos | null = null;
+  const n = o.supporting.length;
+  const rows = (ids: string[], top: number) => {
+    const cols = Math.max(1, Math.floor((Math.max(o.viewW, w + 48) - 48 + gap) / (w + gap)));
+    const used = Math.min(cols, ids.length);
+    const left = Math.max(24, Math.round((o.viewW - (used * w + (used - 1) * gap)) / 2));
+    ids.forEach((id, i) => pos.set(id, { x: left + (i % cols) * (w + gap), y: Math.round(top + Math.floor(i / cols) * (h + gap)) }));
+    return top + Math.ceil(ids.length / cols) * (h + gap) - gap;
+  };
+  if (n) {
+    const cx = (box.x0 + box.x1) / 2, cy = (box.y0 + box.y1) / 2;
+    const rxIn = (box.x1 - box.x0) / 2, ryIn = (box.y1 - box.y0) / 2;
+    const rx = Math.max(rxIn + gap + w / 2, (n * (w + gap)) / (2 * Math.PI));
+    const ry = Math.max(ryIn + gap + h / 2, rx / RING_ASPECT);
+    if (2 * rx + w + 48 <= o.viewW) {
+      // The ring fits: centre it all on the board, the web shifted with it.
+      const ncx = Math.max(rx + w / 2 + 24, o.viewW / 2), ncy = 48 + ry + h / 2;
+      const dx = ncx - cx, dy = ncy - cy;
+      for (const [id, p] of pos) pos.set(id, { x: Math.round(p.x + dx), y: Math.round(p.y + dy) });
+      const step = (2 * Math.PI) / n;
+      o.supporting.forEach((id, i) => {
+        const th = -Math.PI / 2 + (i + 0.5) * step;
+        pos.set(id, { x: Math.round(ncx + rx * Math.cos(th) - w / 2), y: Math.round(ncy + ry * Math.sin(th) - h / 2) });
+      });
+      bottom = ncy + ry + h / 2;
+    } else {
+      supportingHead = { x: Math.round(o.viewW / 2), y: Math.round(bottom + 64) };
+      bottom = rows(o.supporting, bottom + 96);
+    }
+  }
+  let drawer: (Pos & { n: number }) | null = null;
+  if (o.minor.length) {
+    drawer = { x: Math.round(o.viewW / 2), y: Math.round(bottom + 64), n: o.minor.length };
+    if (o.minorOpen) rows(o.minor, bottom + 112);
+  }
+  return { pos, supportingHead, drawer };
 }

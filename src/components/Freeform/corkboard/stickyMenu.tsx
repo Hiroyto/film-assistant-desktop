@@ -15,7 +15,7 @@ import { STICKY_COLOR_KEYS, STICKY_PAPER } from './sandbox';
 
 export type MenuCard = { id: string; name: string; kind: 'scene' | 'character' | 'world'; suggested?: boolean };
 /** What a sticky can be turned into. */
-export type TurnKind = 'scene' | 'character' | 'world' | 'sequence';
+export type TurnKind = 'scene' | 'character' | 'world' | 'sequence' | 'subplot';
 
 /** Longest world title kept whole. */
 const NAME_MAX = 80;
@@ -138,15 +138,12 @@ export function StickyMenu({ at, dark, line, cards, color, onColor, onTurnInto, 
               <div style={{ fontSize: 10, fontWeight: 700, letterSpacing: '.6px', textTransform: 'uppercase', color: faint, padding: '5px 9px 3px' }}>Turn into</div>
               <MenuItem dark={dark} testId="turn-scene" label="Scene" icon={<SceneGlyph />} onClick={() => { onTurnInto('scene'); onClose(); }} />
               <MenuItem dark={dark} testId="turn-character" label="Character" icon={<PersonGlyph />} onClick={() => { onTurnInto('character'); onClose(); }} />
-              <MenuItem dark={dark} testId="turn-world" label="World" icon={<GlobeGlyph />} onClick={() => { onTurnInto('world'); onClose(); }} />
-              <MenuItem dark={dark} testId="turn-sequence" label="Sequence" icon={<StackGlyph />} onClick={() => { onTurnInto('sequence'); onClose(); }} />
-              {/* A subplot has no home on the sandbox until the strip (FIL-707/709);
-                  made now, the sticky would vanish into nothing on the board. */}
-              <div title="Comes with the strip" style={{ ...row(), cursor: 'default', color: faint }} data-sticky-menu-item="turn-subplot">
-                <span aria-hidden style={{ width: 16, display: 'inline-flex', justifyContent: 'center' }}><ThreadGlyph /></span>
-                <span style={{ flex: 1 }}>Subplot</span>
-                <span style={{ fontSize: 10.5 }}>soon</span>
-              </div>
+              <MenuItem dark={dark} testId="turn-world" label="World card" icon={<GlobeGlyph />} onClick={() => { onTurnInto('world'); onClose(); }} />
+              <MenuItem dark={dark} testId="turn-sequence" label="Beat" icon={<StackGlyph />} onClick={() => { onTurnInto('sequence'); onClose(); }} />
+              {/* The strip is its home now (Ben, 2026-12-02, after Otavio:
+                  "Convert sticky into subplot"): the sticky's words become the
+                  subplot's, and it opens in the strip to be named. */}
+              <MenuItem dark={dark} testId="turn-subplot" label="Subplot" icon={<ThreadGlyph />} onClick={() => { onTurnInto('subplot'); onClose(); }} />
               <Sep dark={dark} />
             </>
           )}

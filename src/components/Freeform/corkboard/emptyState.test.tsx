@@ -15,7 +15,7 @@ describe('BoardEmptyState — "Already have a screenplay?"', () => {
 
     expect(screen.getByRole('heading', { name: /already have a screenplay\?/i })).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: /cowork with a \.fdx/i }));
-    fireEvent.click(screen.getByRole('button', { name: /import a \.fdx once/i }));
+    fireEvent.click(screen.getByRole('button', { name: /import your script/i }));
     expect(onCowork).toHaveBeenCalledTimes(1);
     expect(onImport).toHaveBeenCalledTimes(1);
   });
@@ -25,6 +25,6 @@ describe('BoardEmptyState — "Already have a screenplay?"', () => {
 
     expect(screen.getByRole('heading', { name: /already have a screenplay\?/i })).toBeTruthy();
     expect(screen.queryByRole('button', { name: /cowork/i })).toBeNull();
-    expect(screen.getByRole('button', { name: /import a \.fdx once/i })).toBeTruthy();
+    expect(screen.getByRole('button', { name: /import your script/i })).toBeTruthy();
   });
 });

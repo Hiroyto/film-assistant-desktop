@@ -40,7 +40,8 @@ test('on a board with cards: nothing there moves, the new block starts under it,
   const old = [card('o1', 'event', 'Old scene'), card('o_char', 'character', 'Mara')];
   const placed = { o1: { x: 40, y: 40 }, o_char: { x: 400, y: 60 } };
   const items = [...old, ...all];
-  const { pos } = storyLayout({ items, fresh: new Set(all.map((i) => i.id)), placed, sceneOrder: ['o1', 's1', 's2', 's3', 's4', 's5'], involves, boardW: 1440 });
+  // The old scene is not in the line, so no new scene is drawn in beside it.
+  const { pos } = storyLayout({ items, fresh: new Set(all.map((i) => i.id)), placed, sceneOrder: ['s1', 's2', 's3', 's4', 's5'], involves, boardW: 1440 });
   expect(pos.o1).toBeUndefined(); expect(pos.o_char).toBeUndefined();
   const oldBottom = Math.max(...old.map((it) => placed[it.id as 'o1'].y + itemSize(it).h));
   for (const s of scenes) expect(pos[s.id].y).toBeGreaterThan(oldBottom);
@@ -143,4 +144,49 @@ test('a new scene lands beside its line neighbour when the writer placed that ca
 test('with nothing fixed beside it, a new scene still takes the weave', () => {
   const { pos } = storyLayout({ items: scenes, fresh: new Set(scenes.map((s) => s.id)), placed: {}, sceneOrder: ['s1', 's2', 's3', 's4', 's5'], involves: [], boardW: 1440 });
   expect(pos.s1.x).toBeLessThan(pos.s2.x); expect(pos.s2.x).toBeLessThan(pos.s3.x);
+});
+
+test('the leads sit in a row on top, most scenes first; the rest of the cast stays beside its first scene', () => {
+  const sc = Array.from({ length: 8 }, (_, i) => card(`q${i + 1}`, 'event', `Scene ${i + 1}`));
+  const lead = card('c_lead', 'character', 'Marguerite');
+  const second = card('c_second', 'character', 'Halvard');
+  const walkOn = card('c_walk', 'character', 'The ferryman');
+  const cast = [...sc, walkOn, second, lead];
+  // The walk-on opens the story; the leads come in later and stay.
+  const inv = [
+    { from: 'q1', to: 'c_walk' },
+    ...['q2', 'q3', 'q4', 'q5', 'q6', 'q7', 'q8'].map((from) => ({ from, to: 'c_lead' })),
+    ...['q3', 'q4', 'q5', 'q6', 'q7', 'q8'].map((from) => ({ from, to: 'c_second' })),
+  ];
+  const { pos, order } = storyLayout({ items: cast, fresh: new Set(cast.map((i) => i.id)), placed: {}, sceneOrder: sc.map((x) => x.id), involves: inv, boardW: 1440 });
+  expect(overlaps(pos, cast)).toBeNull();
+  const topScene = Math.min(...sc.map((x) => pos[x.id].y));
+  expect(pos.c_lead.y + itemSize(lead).h).toBeLessThan(topScene);
+  expect(pos.c_second.y).toBe(pos.c_lead.y);
+  expect(pos.c_lead.x).toBeLessThan(pos.c_second.x);
+  expect(pos.c_walk.y).toBeGreaterThan(pos.c_lead.y);
+  expect(Math.hypot(pos.c_walk.x - pos.q1.x, pos.c_walk.y - pos.q1.y)).toBeLessThan(Math.hypot(pos.c_walk.x - pos.q8.x, pos.c_walk.y - pos.q8.y));
+  expect(order.slice(0, 2)).toEqual(['c_lead', 'c_second']);
+});
+
+test('on a board wider than the block it sits in the middle; at the design width nothing moves', () => {
+  const sc = ['s1', 's2', 's3', 's4', 's5', 's6'].map((id, i) => card(id, 'event', `Scene ${i + 1}`));
+  const items = [...sc, nell, loose];
+  const inv = [{ from: 's1', to: 'c_nell' }];
+  const lay = (boardW: number) => storyLayout({ items, fresh: new Set(items.map((i) => i.id)), placed: {}, sceneOrder: sc.map((s) => s.id), involves: inv, boardW }).pos;
+  const span = (pos: Record<string, { x: number; y: number }>) => ({ left: Math.min(...sc.map((s) => pos[s.id].x)), right: Math.max(...sc.map((s) => pos[s.id].x + itemSize(s).w)) });
+  const narrow = lay(1440), wide = lay(1816);
+  const n = span(narrow), w = span(wide);
+  // The design width: the margin for the people at the turns, then the weave, filling the board.
+  expect(n.left).toBeLessThan(260);
+  expect(Math.abs((n.left + n.right) / 2 - 1440 / 2)).toBeLessThan(60);
+  // The wide board: the same weave, moved in so it sits in the middle.
+  expect(w.right - w.left).toBe(n.right - n.left);
+  expect(w.left - n.left).toBeGreaterThan(120);
+  expect(Math.abs((w.left + w.right) / 2 - 1816 / 2)).toBeLessThan(60);
+  // What sits beside a scene moves with it; nothing lands on anything.
+  expect(wide.c_nell.x - narrow.c_nell.x).toBe(wide.s1.x - narrow.s1.x);
+  expect(wide.c_nell.y).toBe(narrow.c_nell.y);
+  expect(overlaps(wide, items)).toBeNull();
+  for (const it of items) expect(wide[it.id].x + itemSize(it).w).toBeLessThanOrEqual(1816);
 });

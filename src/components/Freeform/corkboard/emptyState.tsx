@@ -56,7 +56,7 @@ export function BoardEmptyState({
   onCreate,
   onImport,
   onCowork,
-  importTitle = 'Read a PDF, Final Draft (.fdx), Fade In (.fadein) or Fountain (.fountain) screenplay into cards, once',
+  importTitle = 'Build the board from a PDF, Final Draft, Fade In or Fountain screenplay',
   coworkTitle = 'Watch a Final Draft (.fdx) or Fountain (.fountain) file: every save becomes a per-scene save + extraction on this board',
   starters,
   blurb,
@@ -252,11 +252,12 @@ export function BoardEmptyState({
               )}
               {onImport && (
                 <ScreenplayDoor
-                  label="Import a .fdx once"
-                  hint="Read the script into cards one time (PDF, Fade In and Fountain work too)"
+                  label="Import your script"
+                  hint="PDF, Final Draft, Fade In or Fountain. The board is built from your pages."
                   title={importTitle}
                   icon={<ImportIcon />}
                   dark={dark}
+                  tinted
                   onClick={onImport}
                 />
               )}
@@ -343,6 +344,7 @@ function ScreenplayDoor({
   icon,
   dark,
   finalDraft = false,
+  tinted = false,
   onClick,
 }: {
   label: string;
@@ -353,6 +355,9 @@ function ScreenplayDoor({
   /** Hover wears Final Draft's colors (navy field, gold quill): this door
    *  hands the board to that app, and the colors say so before the click. */
   finalDraft?: boolean;
+  /** Orange-tinted at rest, a door in its own right (Ben, 2026-11-15, after
+   *  Marko: the grey import button still read as fine print). */
+  tinted?: boolean;
   onClick: () => void;
 }) {
   const [hover, setHover] = useState(false);
@@ -371,11 +376,16 @@ function ScreenplayDoor({
         borderRadius: 10,
         border: `1px solid ${fd
           ? (dark ? hexToRgba(FD_GOLD, 0.55) : hexToRgba(FD_NAVY_SOFT, 0.5))
+          : tinted ? (hover ? 'rgba(234,88,12,0.75)' : 'rgba(234,88,12,0.45)')
           : hover ? (dark ? '#3f4550' : '#c9c3b4') : (dark ? '#2c2c33' : '#e3ddcd')}`,
         background: fd
           ? (dark
             ? `linear-gradient(135deg, ${hexToRgba(FD_NAVY_SOFT, 0.6)}, ${hexToRgba(FD_NAVY, 0.4)})`
             : `linear-gradient(135deg, ${hexToRgba(FD_NAVY_SOFT, 0.07)}, ${hexToRgba(FD_GOLD, 0.1)})`)
+          : tinted
+            ? (hover
+              ? (dark ? 'rgba(234,88,12,0.18)' : 'rgba(234,88,12,0.12)')
+              : (dark ? 'rgba(234,88,12,0.1)' : 'rgba(234,88,12,0.06)'))
           : hover
             ? (dark ? 'rgba(255,255,255,0.05)' : 'rgba(0,0,0,0.035)')
             : (dark ? 'rgba(255,255,255,0.02)' : 'rgba(0,0,0,0.015)'),
@@ -397,6 +407,7 @@ function ScreenplayDoor({
           fontWeight: 600,
           color: fd
             ? (dark ? '#f6f6f8' : FD_NAVY)
+            : tinted ? (dark ? '#ff8c42' : '#c2410c')
             : hover ? (dark ? '#d6d6de' : '#3d4150') : (dark ? '#9a9aa4' : '#5c5448'),
         }}
       >

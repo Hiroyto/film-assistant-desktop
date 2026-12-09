@@ -56,10 +56,13 @@ describe('PeerQuestionSticky', () => {
     expect(wrap().getAttribute('aria-hidden')).toBe('false');
     const box = screen.getByPlaceholderText('Answer in your own words…');
     fireEvent.change(box, { target: { value: 'She keeps the lamp lit for her brother.' } });
-    fireEvent.click(screen.getByText('Send'));
+    fireEvent.click(screen.getByText('Add it to the card'));
     expect(onAnswer).toHaveBeenCalledWith('She keeps the lamp lit for her brother.');
     expect(wrap().getAttribute('aria-hidden')).toBe('true');
-    fireEvent.click(screen.getByText('Dismiss'));
+    const trash = () => document.querySelector('[data-delete-card="peer-question"]') as HTMLElement;
+    fireEvent.click(trash());
+    expect(onDismiss).not.toHaveBeenCalled();
+    fireEvent.click(trash());
     expect(onDismiss).toHaveBeenCalledTimes(1);
   });
 
@@ -68,7 +71,7 @@ describe('PeerQuestionSticky', () => {
     const { unmount } = render(<PeerQuestionSticky q={q('a')} dark={false} onAnswer={onAnswer} answerBusy="Waiting for the dump in flight to land" />);
     fireEvent.click(screen.getByText('Answer'));
     fireEvent.change(screen.getByPlaceholderText('Answer in your own words…'), { target: { value: 'Yes.' } });
-    fireEvent.click(screen.getByText('Send'));
+    fireEvent.click(screen.getByText('Add it to the card'));
     expect(onAnswer).not.toHaveBeenCalled();
     unmount();
     render(<PeerQuestionSticky q={q('b')} dark onDismiss={() => {}} />);
@@ -110,7 +113,7 @@ describe('on the board', () => {
     expect(container.querySelector('[data-unfold-peer]')).toBeTruthy();
     fireEvent.click(screen.getByText('Answer'));
     fireEvent.change(screen.getByPlaceholderText('Answer in your own words…'), { target: { value: 'The harbour boys row it out.' } });
-    fireEvent.click(screen.getByText('Send'));
+    fireEvent.click(screen.getByText('Add it to the card'));
     expect(onAnswer).toHaveBeenCalledWith(expect.objectContaining({ id: 'w' }), 'world_tide', 'The harbour boys row it out.');
   });
 
@@ -134,7 +137,8 @@ describe('on the board', () => {
     expect(container.querySelectorAll('[data-unfold-peer]').length).toBe(2);
     expect(container.querySelectorAll('[data-unfold-line]').length).toBe(2);
     expect(container.querySelectorAll('[data-mini-stickies] > span').length).toBe(1);
-    fireEvent.click(screen.getAllByText('Dismiss')[0]);
+    const trash = container.querySelector('[data-delete-card="peer-question"]') as HTMLElement;
+    fireEvent.click(trash); fireEvent.click(trash);
     expect(onDismiss).toHaveBeenCalledWith('a');
   });
 
@@ -372,7 +376,8 @@ describe('opening a question to answer it', () => {
     const onDismiss = jest.fn();
     render(<PeerQuestionSticky q={q('a')} dark={false} clickOpens onAnswer={() => {}} onDismiss={onDismiss} />);
     const wrap = () => document.querySelector('[data-peer-answer-wrap]') as HTMLElement;
-    fireEvent.click(screen.getByText('Dismiss'));
+    const trash = document.querySelector('[data-delete-card="peer-question"]') as HTMLElement;
+    fireEvent.click(trash); fireEvent.click(trash);
     expect(onDismiss).toHaveBeenCalled();
     expect(wrap().getAttribute('aria-hidden')).toBe('true');
     fireEvent.click(screen.getByText('Question a?'));
@@ -416,4 +421,36 @@ describe('a pass receipt shows only what is new', () => {
     expect(mark).toBeTruthy();
     expect(mark?.textContent).toBe('');
   });
+});
+
+describe('Discuss (2026-11-13)', () => {
+  test('a question offers Answer and Discuss; Discuss opens from where the sticky is', () => {
+    const onDiscuss = jest.fn();
+    render(<PeerQuestionSticky q={q('d')} dark={false} onAnswer={() => {}} onDiscuss={onDiscuss} />);
+    expect(screen.getByText('Answer')).toBeTruthy();
+    fireEvent.click(screen.getByText('Discuss'));
+    expect(onDiscuss).toHaveBeenCalledTimes(1);
+  });
+  test('a saved discussion shows as a dot on Discuss, never a count', () => {
+    const base = q('e');
+    const withTalk: SandboxFragment = { ...base, peer: { ...base.peer!, discussion: [{ who: 'writer', text: 'a' }, { who: 'peer', text: 'b' }, { who: 'writer', text: 'c' }, { who: 'peer', text: 'd' }] } };
+    const { container } = render(<PeerQuestionSticky q={withTalk} dark={false} onAnswer={() => {}} onDiscuss={() => {}} />);
+    expect(container.querySelector('[data-peer-discuss-dot]')).toBeTruthy();
+    expect(container.textContent).not.toMatch(/\b2\b/);
+  });
+});
+
+test('answered in a discussion: the sticky leads with what was added, the exchange one click away (2026-11-14)', () => {
+  const base = q('t', { open: false, peer: { key: 'k', kind: 'stakes', family: 'development', quote: '', about: [], state: 'answered', passId: '',
+    answer: 'Her job.\n\nCan you just write the phone call for me?', answerVia: 'discussion',
+    discussion: [{ who: 'writer', text: 'Her job.' }, { who: 'peer', text: 'Say more.' }, { who: 'writer', text: 'Can you just write the phone call for me?' }, { who: 'peer', text: 'That is yours to write.' }],
+    receipt: { stickies: [{ id: 's1', text: 'The alterations could cost Nell her job.', on: 'evt_x', onTitle: 'The call' }], cards: [] } } });
+  const onDiscuss = jest.fn();
+  const { container } = render(<PeerQuestionSticky q={base} dark={false} onDiscuss={onDiscuss} onFold={() => {}} />);
+  expect(screen.getByText('Answered in a discussion')).toBeTruthy();
+  expect(container.querySelector('[data-peer-given]')).toBeNull();
+  expect(screen.queryByText(/write the phone call/)).toBeNull();
+  expect(screen.getByText('Added to the board')).toBeTruthy();
+  fireEvent.click(screen.getByText(/Read the discussion/));
+  expect(onDiscuss).toHaveBeenCalledTimes(1);
 });

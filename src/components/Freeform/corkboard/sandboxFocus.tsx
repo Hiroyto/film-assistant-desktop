@@ -185,7 +185,8 @@ export function focusSlides(subject: FocusSubject, ctx: FocusContext): FocusSlid
       }
       out.push(slide('relationships', 'Relationships', rels, 'No one tied to them yet.'));
       const scenes = inv.filter((x) => x.to === e.id).map((x) => ent(x.from)).filter((s): s is ProjectEntity => !!s && (s.type === 'event' || s.type === 'sequence'));
-      if (scenes.length) out.push(slide('scenes', 'Scenes', scenes.map((s) => row(s, s.state === 'parked' ? undefined : 'on the master')), ''));
+      // Always there (2026-11-13): the arc is made down this run of scenes.
+      out.push(slide('scenes', 'Scenes', scenes.map((s) => row(s, s.state === 'parked' ? undefined : 'on the master')), 'Not in any scene yet. Put them in one with the + on the pill.'));
       // No "Before the story" pill (Ben, 2026-10-22): it listed the world
       // entries touching the character, a sample's library among them.
     } else if (e.type === 'location') {
@@ -414,7 +415,6 @@ export function FocusCard({ subject, dark, onDumpInto, aimed, onAskPeer, peerBus
             <>
               {/* Order (Ben, 2026-10-13): sticky, line, braindump, back to a
                   sticky, delete. Place on the master is off for now. */}
-              {onAddSticky && <Act label="Add a sticky" color={stickyC} tint={tint(stickyC)} onClick={onAddSticky} testAttr="data-add-sticky"><IconSticky /></Act>}
               {onAddLine && <Act label={subject.kind === 'card' && subject.entity.type === 'character' ? 'Add a line they say' : 'Add a line of dialogue'} color={lineC} tint={tint(lineC)} onClick={onAddLine} testAttr="data-add-line"><IconLine /></Act>}
               {onDumpInto && <Act label={aimed ? 'Dumping into this card' : 'Braindump into this card'} color="#ff6b35" tint={tint('#ff6b35')} onClick={onDumpInto} on={aimed} testAttr="data-dump-into"><BraindumpIcon size={16} /></Act>}
               {onAskPeer && <Act label={peerBusy ? 'The Peer is reading this card' : peerAsked ? 'Ask the Peer again' : 'Ask the Peer about this card'} color={peerRead ? PEER_BLUE : dark ? PEER_BLUE_LIGHT : PEER_BLUE_INK} tint={tint(PEER_BLUE_INK)} onClick={() => { if (!peerBusy) onAskPeer(); }} pressed={peerBusy} testAttr="data-ask-peer" wide={peerRead ? 'Peer' : undefined}><InternIcon size={18} /></Act>}
@@ -472,6 +472,13 @@ export function FocusCard({ subject, dark, onDumpInto, aimed, onAskPeer, peerBus
         placeholder={onEditBody ? 'No telling yet. Click to write one.' : ''}
         style={{ fontSize: isWorld ? 15 : 13, lineHeight: 1.5, color: isWorld ? (dark ? '#f6f4ee' : '#3b3a33') : dark ? '#c9c9d1' : '#444', fontFamily: isWorld ? SERIF : undefined, borderRadius: 3, margin: isWorld ? '12px -4px 0' : '0 -4px', padding: '1px 4px' }}
       />
+      {/* An imported world entry's evidence: the line of the script it rests on. */}
+      {isWorld && subject.entry.quote && (
+        <div data-world-quote style={{ marginTop: 10, paddingTop: 8, borderTop: `1px solid ${dark ? 'rgba(255,255,255,.14)' : 'rgba(79,122,66,.22)'}` }}>
+          <div style={{ fontSize: 9.5, fontWeight: 800, letterSpacing: '.6px', textTransform: 'uppercase', color: muted, marginBottom: 3 }}>From the script</div>
+          <div style={{ fontFamily: SERIF, fontSize: 13, fontStyle: 'italic', lineHeight: 1.45, color: dark ? '#c9c9d1' : '#5a594f' }}>“{subject.entry.quote}”</div>
+        </div>
+      )}
       {extra}
       {peerRead && <PeerReadSection text={peerRead.text} busy={peerRead.busy} note={peerRead.note} dark={dark} frame={frame} />}
       {editor && (
@@ -511,7 +518,10 @@ export type AddPickSpec = { options: Array<{ id: string; name: string; color?: s
   onNew?: { label: string; run: () => void };
   /** The menu stays open after a pick, for picking several in a row. */
   stayOpen?: boolean };
-export function FocusChips({ slides, idx, onPick, accent, dark, draft, vertical = false, extra, addCast, addTie, addScene, addSubplot }: { slides: FocusSlide[]; idx: number; onPick: (i: number) => void; accent: string; dark: boolean;
+export function FocusChips({ slides, idx, onPick, accent, dark, draft, vertical = false, extra, addCast, addTie, addScene, addSubplot, onAddSticky }: { slides: FocusSlide[]; idx: number; onPick: (i: number) => void; accent: string; dark: boolean;
+  /** A "+" joined to the Stickies pill, the way Cast has one (Ben, 2026-12-02):
+   *  it starts a new sticky on the card. It replaces the card head's button. */
+  onAddSticky?: () => void;
   /** One more control at the end of the row. */
   extra?: React.ReactNode;
   /** A scene's pages, as the rightmost chip (Ben, 2026-10-08: the draft is an orbit pill). */
@@ -559,6 +569,16 @@ export function FocusChips({ slides, idx, onPick, accent, dark, draft, vertical 
             <span className="sbx-chip-n">{count}</span>
           </button>
         );
+        if (s.id === 'stickies' && onAddSticky) {
+          return (
+            <span key={s.id} className="sbx-chip-join">
+              {chip}
+              <button type="button" className="sbx-chip sbx-chip-plus" data-add-sticky aria-label="Add a sticky" title="Add a sticky" onClick={(e) => { e.stopPropagation(); onAddSticky(); }} onPointerDown={stop} onPointerUp={stop}>
+                <IconPlus />
+              </button>
+            </span>
+          );
+        }
         const add: AddPickSpec | undefined = s.id === 'cast' ? addCast : s.id === 'relationships' ? addTie : s.id === 'scenes' ? addScene : s.id === 'subplots' ? addSubplot : undefined;
         if (add && (add.options.length || add.onNew)) {
           const pick = s.id === 'cast' ? { title: 'Add to the cast', test: 'data-add-cast', find: 'Find a character', none: 'No one by that name.' }
@@ -593,7 +613,9 @@ export function FocusChips({ slides, idx, onPick, accent, dark, draft, vertical 
 /** Add to the cast: the "+" joined to the Cast pill, opening a small menu in
  *  the board's own look (the SpeakerPick pattern: portalled, filter when the
  *  list is long, arrows and Enter, Esc or a click away closes). */
-function AddCastPick({ options, onPick, onNew, stayOpen = false, dark, title = 'Add to the cast', testAttr = 'data-add-cast', find = 'Find a character', none = 'No one by that name.', icon, trigger, verb = 'Add', noDot = false }: { options: Array<{ id: string; name: string; color?: string }>; onPick: (id: string) => void; onNew?: { label: string; run: () => void }; stayOpen?: boolean; dark: boolean; title?: string; testAttr?: string; find?: string; none?: string; icon?: React.ReactNode;
+function AddCastPick({ options, onPick, onNew, stayOpen = false, dark, title = 'Add to the cast', testAttr = 'data-add-cast', find = 'Find a character', none = 'No one by that name.', icon, trigger, verb = 'Add', noDot = false, noTitle = false }: { options: Array<{ id: string; name: string; color?: string }>; onPick: (id: string) => void; onNew?: { label: string; run: () => void }; stayOpen?: boolean; dark: boolean; title?: string; testAttr?: string; find?: string; none?: string; icon?: React.ReactNode;
+  /** Wrapped in a styled tooltip of its own: no browser one on the trigger. */
+  noTitle?: boolean;
   /** A worded button instead of the "+" chip (the strip card's Add a scene, a scene's word on a subplot). */
   trigger?: { label: string; style?: React.CSSProperties };
   /** The word shown on the hovered row. */
@@ -612,7 +634,12 @@ function AddCastPick({ options, onPick, onNew, stayOpen = false, dark, title = '
   const place = () => {
     const r = btnRef.current?.getBoundingClientRect();
     if (!r) return;
-    setAt({ left: Math.min(Math.max(8, r.left), window.innerWidth - W - 8), top: r.bottom + 6 });
+    // Opens upward when there is no room under the button (2026-12-02: the
+    // last words of a note's turn menu ran off the bottom of the window).
+    const tall = 44 + (options.length > 6 ? 38 : 0) + Math.min(options.length * 33, 240) + (onNew ? 36 : 0);
+    const below = r.bottom + 6;
+    const top = below + tall > window.innerHeight - 8 && r.top - 6 - tall >= 8 ? r.top - 6 - tall : below;
+    setAt({ left: Math.min(Math.max(8, r.left), window.innerWidth - W - 8), top });
   };
   const close = () => setOpen(false);
   const pick = (id: string) => { onPick(id); if (stayOpen && options.length > 1) setHi((h) => Math.max(0, Math.min(h, opts.length - 2))); else close(); };
@@ -638,12 +665,23 @@ function AddCastPick({ options, onPick, onNew, stayOpen = false, dark, title = '
   return (
     <>
       <button
-        ref={btnRef} type="button" className={trigger ? undefined : 'sbx-chip sbx-chip-plus'} style={trigger?.style} {...{ [testAttr]: '' }} aria-haspopup="listbox" aria-expanded={open} aria-label={trigger ? undefined : title} title={title}
+        ref={btnRef} type="button" className={trigger ? undefined : 'sbx-chip sbx-chip-plus'} style={trigger?.style} {...{ [testAttr]: '' }} aria-haspopup="listbox" aria-expanded={open} aria-label={trigger ? undefined : title} title={noTitle ? undefined : title}
         onClick={(e) => { e.stopPropagation(); if (open) close(); else { place(); setQ(''); setHi(0); setOpen(true); } }}
         onPointerDown={stop} onPointerUp={stop}
       >
         {trigger ? trigger.label : (icon ?? <IconPersonPlus />)}
       </button>
+      {/* A LAYER UNDER THE MENU (Ben, 2026-12-02, after Otavio: "when i open it
+          and try to click off of it, it takes me back to the main board"). The
+          click away used to land on the board as well, which closed the open
+          card. Now it lands here: it closes the menu and nothing else. */}
+      {open && at && createPortal(
+        <div data-pick-backdrop aria-hidden
+          onPointerDown={(e) => { e.stopPropagation(); e.preventDefault(); close(); }} onPointerUp={stop} onClick={stop} onDoubleClick={stop}
+          onContextMenu={(e) => { e.preventDefault(); e.stopPropagation(); close(); }}
+          style={{ position: 'fixed', inset: 0, zIndex: 999, background: 'transparent' }} />,
+        document.body,
+      )}
       {open && at && createPortal(
         <div
           ref={menuRef} data-add-cast-menu role="listbox" aria-label={title} tabIndex={-1}
@@ -735,7 +773,13 @@ export function StickySatellite({ f, i, dark, editing = false, onEdit, onDoneEdi
   return (
     <div
       data-focus-sticky={f.id} title={editing ? undefined : f.source && f.source !== f.text ? f.source : undefined}
-      onContextMenu={onMenu && !editing ? (e) => { e.preventDefault(); e.stopPropagation(); onMenu({ x: e.clientX, y: e.clientY }); } : undefined}
+      // While it is being written the menu still opens from its paper (Ben,
+      // 2026-12-02: right-click did nothing on a sticky that was open); inside
+      // the words the browser's own menu stays, for paste and spelling.
+      onContextMenu={onMenu ? (e) => {
+        if (editing && (e.target as Element).closest?.('textarea, input, [contenteditable="true"]')) return;
+        e.preventDefault(); e.stopPropagation(); onMenu({ x: e.clientX, y: e.clientY });
+      } : undefined}
       style={{
         position: 'relative', width: STICKY_SAT_W, boxSizing: 'border-box', padding: '9px 10px 10px', borderRadius: 1, cursor: editing ? 'text' : 'grab',
         background: dark ? pp.dark : pp.light, color: dark ? '#f6f4ee' : '#3b3a33', fontSize: 11.5, lineHeight: 1.35, fontFamily: SERIF,

@@ -288,12 +288,42 @@ export function TemplateTag({ dark }: { dark: boolean }) {
  *    in the gaps the characters left; the rest run along the top.
  *  The unevenness is fixed per position, so a template always lands the same
  *  way. Items that are not template material keep their place. */
-export function templateLayout(items: StageItem[], sceneOrder: string[], involves: Array<{ from: string; to: string }> = [], boardW = 1440): Record<string, Pos> {
-  const tpl = (it: StageItem) => (it.kind === 'card' ? String((it.entity as any).template ?? '') === '1' : it.kind === 'world' ? !!it.entry.template : it.kind === 'sticky' ? !!it.fragment.template : false);
+export function templateLayout(items: StageItem[], sceneOrder: string[], involves: Array<{ from: string; to: string }> = [], boardW = 1440,
+  /** The merged board (2026-11-13): lay out these cards instead of the
+   *  template's (a story moved over, an import), starting at `top`. */
+  opts: { only?: (it: StageItem) => boolean; top?: number;
+    /** What is already on the board (Ben, 2026-11-14: an import's world
+     *  cards landed on its scenes). Nothing is laid over these, and a card
+     *  whose scene is among them still lands beside that scene. */
+    fixed?: Record<string, { x: number; y: number; w: number; h: number }>;
+    /** Scenes and beats this same weave already placed (an import landing in
+     *  batches, 2026-11-15): the new ones carry the weave on from them rather
+     *  than starting a row below everything. */
+    weaveFrom?: Set<string> } = {}): Record<string, Pos> {
+  const tpl = opts.only ?? ((it: StageItem) => (it.kind === 'card' ? String((it.entity as any).template ?? '') === '1' : it.kind === 'world' ? !!it.entry.template : it.kind === 'sticky' ? !!it.fragment.template : false));
   const out: Record<string, Pos> = {};
-  const LEFT = 24, TOP = 24;
+  const EDGE = 24, TOP = opts.top ?? 24;
+  // The weave's geometry first: its width decides where the whole block
+  // starts, the notes along the top included.
+  const rank = new Map(sceneOrder.map((id, i) => [id, i]));
+  const scenes = items.filter((it) => tpl(it) && it.kind === 'card' && it.entity.type === 'event')
+    .sort((a, b) => (rank.get(a.id) ?? 1e6) - (rank.get(b.id) ?? 1e6));
+  const sz = scenes.length ? itemSize(scenes[0]) : { w: 300, h: 140 };
+  const stepX = sz.w + 60;
+  const perBand = Math.max(2, Math.min(4, Math.floor((boardW - EDGE - sz.w) / stepX) + 1));
+  // CENTRED ON A WIDE BOARD (2026-12-01): the weave is laid at its own width
+  // (four across at most) and a board wider than that has the spare room
+  // split either side, so the block sits in the middle instead of hugging
+  // the left edge (an import on the desktop at 1920 px sat pushed left, a
+  // third of the board empty on the right). Everything placed beside a
+  // scene follows it; at the design width (1440) nothing moves. A later
+  // batch of the same weave (`fixed`) gets the same shift from the same
+  // board width, so it carries on in line.
+  const shift = Math.max(0, Math.floor((boardW - (EDGE + 20 + (perBand - 1) * stepX + sz.w + 20)) / 2));
+  const LEFT = EDGE + shift;
   const wob = (i: number, amp: number) => (((i * 37 + 11) % 9) - 4) * (amp / 4);
-  const rects: Array<{ x: number; y: number; w: number; h: number }> = [];
+  const fixed = opts.fixed ?? null;
+  const rects: Array<{ x: number; y: number; w: number; h: number }> = fixed ? Object.values(fixed).map((r) => ({ ...r })) : [];
   const put = (it: StageItem, p: Pos) => { const z = itemSize(it); out[it.id] = { x: Math.round(Math.max(0, p.x)), y: Math.round(Math.max(0, p.y)) }; rects.push({ ...out[it.id], ...z }); };
   const clear = (p: Pos, z: { w: number; h: number }, pad = 18) => rects.every((r) => p.x + z.w + pad <= r.x || r.x + r.w + pad <= p.x || p.y + z.h + pad <= r.y || r.y + r.h + pad <= p.y);
 
@@ -303,9 +333,12 @@ export function templateLayout(items: StageItem[], sceneOrder: string[], involve
   // A note that names its scene (`near`) waits for the weave and lands beside
   // that scene; only the rest run along the top.
   // A sample's world entry names its scene the same way (2026-10-22).
-  const nearOf = (it: StageItem) => (it.kind === 'sticky' ? it.fragment.near : it.kind === 'world' ? it.entry.near : undefined);
-  const world = items.filter((it) => tpl(it) && (it.kind === 'world' || it.kind === 'sticky') && !nearOf(it));
-  const nearNotes = items.filter((it) => tpl(it) && (it.kind === 'sticky' || it.kind === 'world') && !!nearOf(it));
+  // An imported world entry is near the scene that establishes it (its quoted line).
+  const nearOf = (it: StageItem) => (it.kind === 'sticky' ? it.fragment.near : it.kind === 'world' ? (it.entry.near ?? (fixed ? it.entry.establishedIn?.[0] : undefined)) : undefined);
+  // On a board already laid out every world card finds a spot like a person
+  // does (nothing runs along a top that is not this layout's).
+  const world = fixed ? [] : items.filter((it) => tpl(it) && (it.kind === 'world' || it.kind === 'sticky') && !nearOf(it));
+  const nearNotes = items.filter((it) => tpl(it) && (it.kind === 'sticky' || it.kind === 'world') && (fixed || !!nearOf(it)));
   let wx = LEFT, wy = TOP, rowH = 0;
   world.forEach((it, i) => {
     const z = itemSize(it);
@@ -315,10 +348,11 @@ export function templateLayout(items: StageItem[], sceneOrder: string[], involve
     rowH = Math.max(rowH, z.h);
   });
   // The scenes start just under them (2026-10-14: they began far too low).
-  const minCharY = world.length ? wy + rowH + 24 : TOP;
+  // Beside a scene already on the board is anywhere on it.
+  const minCharY = fixed ? 0 : world.length ? wy + rowH + 24 : TOP;
   // With nothing along the top, keep a strip above the first row so the
   // people and notes of scene one have somewhere to sit.
-  const top = world.length ? wy + rowH + 64 : TOP + 150;
+  const top = fixed ? TOP + 150 : world.length ? wy + rowH + 64 : TOP + 150;
 
   // THE WEAVE, AS BEN LAID IT OUT (2026-11-08: "this is the layout i want
   // actually", The Matrix arranged by hand): four across, each a step lower
@@ -327,21 +361,18 @@ export function templateLayout(items: StageItem[], sceneOrder: string[], involve
   // row at the right, Act III sits in the line ahead of its scene), the
   // opening tab hangs over the first scene. Characters and world cards find
   // room above, between and beside.
-  const rank = new Map(sceneOrder.map((id, i) => [id, i]));
-  const scenes = items.filter((it) => tpl(it) && it.kind === 'card' && it.entity.type === 'event')
-    .sort((a, b) => (rank.get(a.id) ?? 1e6) - (rank.get(b.id) ?? 1e6));
   const line = items.filter((it) => tpl(it) && it.kind === 'card' && (it.entity.type === 'event' || it.entity.type === 'sequence'))
     .sort((a, b) => (rank.get(a.id) ?? 1e6) - (rank.get(b.id) ?? 1e6));
-  const sz = scenes.length ? itemSize(scenes[0]) : { w: 300, h: 140 };
-  const firstAt = line.findIndex((it) => it.kind === 'card' && it.entity.type === 'event');
+  // Carried on from an earlier batch of the same weave: its place in it.
+  const offset = opts.weaveFrom ? [...opts.weaveFrom].filter((id) => !!fixed?.[id]).length : 0;
+  const firstAt = offset ? 0 : line.findIndex((it) => it.kind === 'card' && it.entity.type === 'event');
   const leading = firstAt > 0 ? line.slice(0, firstAt) : [];
   const weave = firstAt > 0 ? line.slice(firstAt) : line;
-  const stepX = sz.w + 60;
-  const perBand = Math.max(2, Math.min(4, Math.floor((boardW - LEFT - sz.w) / stepX) + 1));
   const WEAVE_X = LEFT + 20;
   const STAIR = 30; // each one a little lower than the last
   const bandH = sz.h + STAIR * (perBand - 1) + 100; // a row, plus the room between rows (Ben's: about 310)
-  weave.forEach((it, i) => {
+  weave.forEach((it, k) => {
+    const i = k + offset;
     const band = Math.floor(i / perBand), j = i % perBand;
     const col = band % 2 === 0 ? j : perBand - 1 - j; // back and forth
     const z = itemSize(it);
@@ -356,23 +387,34 @@ export function templateLayout(items: StageItem[], sceneOrder: string[], involve
   });
   // The thread between scenes is not a place to sit: a strip along each
   // link counts as taken (2026-10-14: a note landed on the thread at a turn).
-  for (let k = 0; k < line.length - 1; k++) {
-    const a = out[line[k].id], b = out[line[k + 1].id];
+  // With a board already laid out, the thread between its scenes too.
+  const threadLine = fixed
+    ? items.filter((it) => it.kind === 'card' && (it.entity.type === 'event' || it.entity.type === 'sequence') && (tpl(it) || !!fixed[it.id])).sort((a, b) => (rank.get(a.id) ?? 1e6) - (rank.get(b.id) ?? 1e6))
+    : line;
+  const posAt = (id: string) => out[id] ?? (fixed?.[id] ? { x: fixed[id].x, y: fixed[id].y } : undefined);
+  for (let k = 0; k < threadLine.length - 1; k++) {
+    const a = posAt(threadLine[k].id), b = posAt(threadLine[k + 1].id);
     if (!a || !b) continue;
-    const za = itemSize(line[k]), zb = itemSize(line[k + 1]);
+    const za = itemSize(threadLine[k]), zb = itemSize(threadLine[k + 1]);
     const ax = a.x + za.w / 2, ay = a.y + za.h / 2, bx = b.x + zb.w / 2, by = b.y + zb.h / 2;
     if (Math.abs(bx - ax) < Math.abs(by - ay)) rects.push({ x: (ax + bx) / 2 - 8, y: Math.min(ay, by), w: 16, h: Math.abs(by - ay) });
     else rects.push({ x: Math.min(ax, bx), y: (ay + by) / 2 - 8, w: Math.abs(bx - ax), h: 16 });
   }
   // Characters beside the first scene they are in, in a gap.
+  // The scenes a card can sit beside: this layout's, and those already placed.
+  const anchorScenes = fixed
+    ? items.filter((it) => it.kind === 'card' && it.entity.type === 'event' && (tpl(it) || !!fixed[it.id])).sort((a, b) => (rank.get(a.id) ?? 1e6) - (rank.get(b.id) ?? 1e6))
+    : scenes;
   const firstScene = new Map<string, string>();
-  for (const sc of scenes) for (const e of involves) if (e.from === sc.id && !firstScene.has(e.to)) firstScene.set(e.to, sc.id);
+  for (const sc of anchorScenes) for (const e of involves) if (e.from === sc.id && !firstScene.has(e.to)) firstScene.set(e.to, sc.id);
   // Whoever appears first picks first, so a scene-one character is not
   // crowded away from scene one by someone who arrives later.
-  const order = new Map(scenes.map((sc, i) => [sc.id, i]));
+  const order = new Map(anchorScenes.map((sc, i) => [sc.id, i]));
   const chars = items.filter((it) => tpl(it) && it.kind === 'card' && it.entity.type === 'character')
     .sort((a, b) => (order.get(firstScene.get(a.id) ?? '') ?? 1e6) - (order.get(firstScene.get(b.id) ?? '') ?? 1e6));
   let edgeY = top;
+  const PER_SCENE = 2;
+  const load = new Map<string, number>();
   // Last resort: down the right edge of the board.
   const edgeX = Math.min(WEAVE_X + (perBand - 1) * stepX + sz.w + 48, boardW - 240);
   // Beside an anchor scene, in a gap; failing that, outward around it;
@@ -399,8 +441,16 @@ export function templateLayout(items: StageItem[], sceneOrder: string[], involve
     };
     // Their first scene, then the next ones they are in: a crowded opening
     // scene spreads its people along the scenes they share.
-    const anchors = anchorIds.map((id) => out[id]).filter((a): a is Pos => !!a);
-    for (const anchor of anchors) for (const p of spotsBy(anchor)) if (ok(p)) { put(it, p); return; }
+    const at = (id: string) => out[id] ?? (fixed?.[id] ? { x: fixed[id].x, y: fixed[id].y } : undefined);
+    const anchorList = anchorIds.map((id) => ({ id, pos: at(id) })).filter((a): a is { id: string; pos: Pos } => !!a.pos);
+    const anchors = anchorList.map((a) => a.pos);
+    // An import's cast is big (Ben, 2026-11-15: "characters bunch up"): a
+    // scene takes at most PER_SCENE cards beside it, and someone whose scene
+    // is full moves on to the next scene they are in.
+    for (const a of anchorList) {
+      if (fixed && (load.get(a.id) ?? 0) >= PER_SCENE) continue;
+      for (const p of spotsBy(a.pos)) if (ok(p)) { put(it, p); load.set(a.id, (load.get(a.id) ?? 0) + 1); return; }
+    }
     // Then outward around the first one.
     const first = anchors[0];
     if (first) {
@@ -413,23 +463,33 @@ export function templateLayout(items: StageItem[], sceneOrder: string[], involve
         }
       }
     }
-    // Last, the right edge of the weave.
     while (!clear({ x: edgeX, y: edgeY }, z)) edgeY += 24;
     put(it, { x: edgeX, y: edgeY });
     edgeY += z.h + 24;
   };
-  const scenesOf = (charId: string) => scenes.filter((sc) => involves.some((e) => e.from === sc.id && e.to === charId)).map((sc) => sc.id);
+  // A scene and the ones straight after it in the story.
+  const after = (id: string | undefined, n: number) => {
+    const k = anchorScenes.findIndex((sc) => sc.id === id);
+    return k < 0 ? [] : anchorScenes.slice(k, k + 1 + n).map((sc) => sc.id);
+  };
+  const scenesOf = (charId: string) => anchorScenes.filter((sc) => involves.some((e) => e.from === sc.id && e.to === charId)).map((sc) => sc.id);
   // World notes first (Ben, 2026-11-08: "keep the world stickies close to
   // where they are established"): each takes the spot beside the scene that
   // sets it up before the people do.
   nearNotes.sort((a, b) => (order.get(nearOf(a) ?? '') ?? 1e6) - (order.get(nearOf(b) ?? '') ?? 1e6))
-    .forEach((it, i) => placeNear(it, [nearOf(it)!], i));
-  chars.forEach((it, i) => placeNear(it, scenesOf(it.id), i + nearNotes.length));
+    .forEach((it, i) => placeNear(it, fixed ? after(nearOf(it), 2) : [nearOf(it)!], i));
+  // An import's people gravitate to their introduction (Ben, 2026-11-15): its
+  // scene, then the scenes straight after it in the story, never a far-off
+  // later scene. The weave is never moved for them.
+  chars.forEach((it, i) => placeNear(it, fixed ? after(firstScene.get(it.id), 4) : scenesOf(it.id), i + nearNotes.length));
   // THE TOP ROW (Ben, 2026-11-08: "these cards should be closer to fitting
   // to the top row"): what sits above the first row of scenes (the opening
   // tab, the people and notes over it) lines up along the top of the board
   // instead of each hanging at its own height. One that would land on
   // another stays where it was.
+  // Not for a batch woven into a board already laid out: what sits above its
+  // first row is beside scenes placed before, and stays there.
+  if (fixed) return out;
   const firstRowTop = Math.min(...weave.slice(0, perBand).map((it) => out[it.id]?.y ?? Infinity));
   const sizeOf = new Map(items.map((it) => [it.id, itemSize(it)]));
   const above = Object.keys(out).filter((id) => !!sizeOf.get(id) && out[id].y < firstRowTop && !weave.slice(0, perBand).some((it) => it.id === id))

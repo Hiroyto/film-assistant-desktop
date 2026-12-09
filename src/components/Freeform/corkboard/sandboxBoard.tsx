@@ -36,7 +36,8 @@ import { CastCtx, DialogueFace, LineNote, NOTE_STYLE, SpeakerPick, SCRIPT_FACE, 
 import { TrashButton } from './sandboxTrash';
 import { TemplateTag } from './sandboxTemplates';
 import { FOCUS_W, WRITING_W, GHOST_W, GHOST_H, STICKY_SAT_W, STICKY_SAT_H, CHIP_H, AddPick, FocusCard, FocusChips, GhostSatellite, StickySatellite, TieLabel, GlobeIcon, focusSlides, pairTies, tieLabel, type FocusRow, type Tie } from './sandboxFocus';
-import { ringLabel, ringSlots, tieCurve, tieLabelW, unfoldAround, webLabelSpots, webLayout, type Rect } from './sandboxRing';
+import { ringLabel, ringSlots, tieCurve, tieLabelW, tieredWeb, unfoldAround, webLabelSpots, webLayout, type Rect } from './sandboxRing';
+import { MAX_PRINCIPALS, characterTiers } from './characterTiers';
 import { connectDiff } from './sandboxConnect';
 import { beatPlaceAt, sceneLine } from './sandboxBeats';
 import { TL, timelineIndexAt, timelineLayout } from './sandboxTimeline';
@@ -45,10 +46,14 @@ import { PEER_CSS, PEER_STICKY_W, PeerMini, PeerQuestionSticky, peerHomes, peerS
 
 export type Pos = { x: number; y: number };
 
-// Heights trimmed 2026-10-09 once the control row left the collapsed card;
-// character back to 112 the same day so two summary lines fit under a one-line name.
+// Heights trimmed 2026-10-09 once the control row left the collapsed card.
 export const SCENE_W = 300; export const SCENE_H = 140;
-export const CHAR_W = 220; export const CHAR_H = 112;
+/** A character card is its name only (Ben, 2026-11-18: the description on the
+ *  board competed with the scenes). Kicker, rule, the name, no slack under it; the
+ *  description lives on the open card. */
+export const CHAR_W = 220; export const CHAR_H = 64;
+/** A name too long for one line gets a second, and the card the room for it. */
+export const CHAR_H_TALL = 82; const CHAR_ONE_LINE = 22;
 /** Template material (2026-10-14) wears a mark until the writer edits it. */
 export function isTemplateItem(it: StageItem): boolean {
   if (it.kind === 'card') return String((it.entity as any).template ?? '') === '1';
@@ -94,11 +99,115 @@ export const SCENE_MIN = { w: 220, h: 110 }, SCENE_MAX = { w: 720, h: 560 };
 export const BEAT_MARK = { w: 260, h: 70 };
 /** A beat is a checkpoint, smaller than a scene: its words and a count. */
 export const BEAT_CARD = { w: 260, h: 70 };
+/** A character card hugs its name (Ben, 2026-11-18): as wide as the name
+ *  needs, between the kicker's width and the full card. The name is measured
+ *  in the card's own face; where there is no canvas (tests, a server), an
+ *  estimate from the letters stands in, and a name it undershoots ends on an
+ *  ellipsis rather than spilling. */
+export const CHAR_MIN_W = 104;
+/** Pulled at least this tall, a character card shows its description. */
+export const CHAR_OPEN_H = 92;
+const CHAR_NAME_FONT = '650 14px system-ui, sans-serif';
+const nameWidths = new Map<string, number>();
+let nameCtx: CanvasRenderingContext2D | null | undefined;
+function nameWidth(t: string): number {
+  const hit = nameWidths.get(t);
+  if (hit !== undefined) return hit;
+  if (nameCtx === undefined) {
+    nameCtx = null;
+    try {
+      if (typeof document !== 'undefined' && !/jsdom/i.test(navigator.userAgent)) nameCtx = document.createElement('canvas').getContext('2d');
+    } catch { /* estimate below */ }
+  }
+  let px = 0;
+  if (nameCtx) { nameCtx.font = CHAR_NAME_FONT; px = nameCtx.measureText(t).width; }
+  else for (const ch of t) px += /[A-Z0-9MWmw]/.test(ch) ? 10 : /[ iljtf.,'\-]/.test(ch) ? 5 : 8.2;
+  if (nameWidths.size > 2000) nameWidths.clear();
+  nameWidths.set(t, px);
+  return px;
+}
+export function charCard(name: string): { w: number; h: number } {
+  const t = name.trim();
+  if (t.length > CHAR_ONE_LINE) return { w: CHAR_W, h: CHAR_H_TALL };
+  // 16px padding a side, the border, and a pixel so a rounded-down width never clips.
+  return { w: Math.max(CHAR_MIN_W, Math.min(CHAR_W, Math.ceil(nameWidth(t)) + 37)), h: CHAR_H };
+}
 export function sizedCard(e: ProjectEntity): { w: number; h: number } {
   if (e.type === 'sequence' && (e as any).beat_done) return BEAT_MARK;
   if (e.type === 'sequence') return BEAT_CARD;
   const z = (e as any).card_size as { w: number; h: number } | undefined;
+  // A character pulled open by its corner keeps that size and shows its
+  // description; let go near its resting height, it hugs its name again.
+  if (e.type === 'character') return z && z.w > 0 && z.h >= CHAR_OPEN_H ? z : charCard(rawTitle(e));
   return e.type === 'event' && z && z.w > 0 && z.h > 0 ? z : cardSize(e.type);
+}
+
+/** THE ARC NOTE IS A STICKY (Ben, 2026-12-02, after Otavio: "the editable
+ *  bubbles are weird and dont read very well, they should just be in sticky
+ *  style and readable all the way through with the enums staying"). What a
+ *  scene does to the character, on sticky paper under the scene, every word
+ *  of it shown; the turn's word sits in the note's foot. The room it takes
+ *  under its scene is worked out from its words, so nothing is clamped. */
+const ARC_NOTE_FACE = "'Iowan Old Style','Palatino Linotype',Palatino,'Book Antiqua',Georgia,serif";
+const ARC_NOTE_FONT = 12.5, ARC_NOTE_LEAD = 1.4, ARC_NOTE_FOOT = 30, ARC_NOTE_PAD = 10, ARC_NOTE_GAP = 6;
+/** The note's height for these words at this width (an estimate from the
+ *  letters; the note itself grows to its text, this is the room kept for it). */
+export function arcNoteHeight(text: string, w: number): number {
+  const perLine = Math.max(12, Math.floor((w - 2 * ARC_NOTE_PAD - 4) / (ARC_NOTE_FONT * 0.5)));
+  const lines = String(text || '').split('\n').reduce((n, para) => n + Math.max(1, Math.ceil(para.length / perLine)), 0);
+  return Math.round(ARC_NOTE_PAD + Math.max(1, lines) * ARC_NOTE_FONT * ARC_NOTE_LEAD + 6 + ARC_NOTE_FOOT);
+}
+/** The room under a scene for its note, the gap above it included. */
+function arcNoteRoom(text: string, w: number, placeholder = ''): number {
+  return ARC_NOTE_GAP + arcNoteHeight(text || placeholder, w) + 8;
+}
+
+/** A scene's note on a character's arc: what the scene does to them. Click to
+ *  write; Enter keeps it, Esc lets it go, a click away keeps it. A read Build
+ *  arc wrote is marked so, and is the writer's the moment they edit it. */
+function ArcNote({ x, y, w, text, read, placeholder, dark, accent, glow = false, onSave, foot }: { x: number; y: number; w: number; text: string; read: boolean; placeholder: string; dark: boolean; accent: string; glow?: boolean; onSave: (t: string) => void;
+  /** The turn's word, at the right of the note's foot. */
+  foot?: React.ReactNode }) {
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState(text);
+  const ref = useRef<HTMLTextAreaElement | null>(null);
+  const fit = () => { const t = ref.current; if (t) { t.style.height = 'auto'; t.style.height = `${t.scrollHeight}px`; } };
+  useEffect(() => { if (editing) { const t = ref.current; if (t) { t.focus(); t.setSelectionRange(t.value.length, t.value.length); fit(); } } }, [editing]);
+  const done = (keep: boolean) => { setEditing(false); const t = draft.trim(); if (keep && t !== text.trim()) onSave(t); else setDraft(text); };
+  const stop = (e: React.SyntheticEvent) => e.stopPropagation();
+  const paper = stickyPaper({ kind: 'note' });
+  const ink = dark ? '#f6f4ee' : '#3b3a33';
+  const words: React.CSSProperties = { fontFamily: ARC_NOTE_FACE, fontSize: ARC_NOTE_FONT, lineHeight: ARC_NOTE_LEAD, color: ink, whiteSpace: 'pre-wrap', wordBreak: 'break-word' };
+  const empty = !text && !editing;
+  return (
+    <div data-arc-note-wrap onPointerDown={stop} onPointerUp={stop} onClick={stop}
+      style={{ position: 'absolute', left: x, top: y, width: w, boxSizing: 'border-box', zIndex: editing ? 34 : 32, borderRadius: 1, padding: `${ARC_NOTE_PAD}px ${ARC_NOTE_PAD}px 6px`,
+        background: dark ? paper.dark : paper.light,
+        boxShadow: dark ? `0 4px 12px rgba(0,0,0,.55), 0 0 0 1.5px ${paper.glow}` : '0 2px 4px rgba(0,0,0,.08), 0 8px 14px rgba(120,90,40,.10)',
+        // An empty note is a slot, in Build arc's colour (Ben: tie the button
+        // to these spaces); it lights while Build arc is under the hand.
+        ...(empty ? { opacity: glow ? 1 : 0.78, outline: `1.5px dashed ${accent}${glow ? '' : '88'}`, outlineOffset: -1, boxShadow: glow ? `0 0 0 3px ${accent}33` : 'none', transition: 'opacity 160ms ease, box-shadow 160ms ease' } : {}),
+        ...(editing ? { boxShadow: `0 0 0 1.5px ${accent}, 0 8px 18px rgba(120,90,40,.16)` } : {}) }}>
+      {editing ? (
+        <textarea ref={ref} data-arc-note-edit value={draft} rows={1} onChange={(e) => { setDraft(e.target.value); fit(); }}
+          onKeyDown={(e) => { e.stopPropagation(); if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); done(true); } else if (e.key === 'Escape') { e.preventDefault(); done(false); } }}
+          onBlur={() => done(true)} placeholder={placeholder}
+          style={{ ...words, display: 'block', width: '100%', boxSizing: 'border-box', resize: 'none', outline: 'none', border: 'none', padding: 0, margin: 0, background: 'transparent', overflow: 'hidden' }} />
+      ) : (
+        <div data-arc-note role="button" tabIndex={0} title={text ? 'Click to edit' : 'Click to write what this scene does to them'}
+          onClick={(e) => { e.stopPropagation(); setDraft(text); setEditing(true); }}
+          onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); setDraft(text); setEditing(true); } }}
+          style={{ ...words, cursor: 'text', outline: 'none', minHeight: ARC_NOTE_FONT * ARC_NOTE_LEAD, ...(text ? {} : { fontStyle: 'italic', color: dark ? 'rgba(246,244,238,.62)' : 'rgba(59,58,51,.6)' }) }}>
+          {text || placeholder}
+        </div>
+      )}
+      <div style={{ display: 'flex', alignItems: 'center', gap: 8, height: ARC_NOTE_FOOT - 6, marginTop: 6 }}>
+        {read && !editing && <span data-arc-note-read title="Written by Build arc. Edit it and it is yours." style={{ fontFamily: 'system-ui, sans-serif', fontSize: 9.5, fontWeight: 700, letterSpacing: '.5px', textTransform: 'uppercase', color: dark ? 'rgba(246,244,238,.7)' : 'rgba(59,58,51,.6)' }}>Read</span>}
+        <span style={{ flex: 1 }} />
+        {foot}
+      </div>
+    </div>
+  );
 }
 
 export function cardTitle(e: ProjectEntity): string {
@@ -483,13 +592,15 @@ const RING_CSS = `
 [data-sticky-grip]{opacity:0;color:inherit;transition:opacity 120ms ease}
 [data-sticky-id]:hover>[data-sticky-grip]{opacity:.45}
 [data-sticky-grip]:hover{opacity:.85!important}
+[data-stage-item].ff-processing>*{animation:cb-shimmer 1.5s ease-in-out infinite}
+@media (prefers-reduced-motion: reduce){[data-stage-item].ff-processing>*{animation:none}}
 [data-stage-item].ff-lit>*{box-shadow:0 0 0 2.5px rgba(255,140,66,.9),0 0 16px rgba(255,140,66,.35)!important;transition:box-shadow 200ms ease}
 @keyframes ffsbgrow{from{transform:scale(.54);opacity:.7}to{transform:scale(1);opacity:1}}
 [data-stage-item][data-focus-wrap]>*{animation:ffsbgrow 520ms cubic-bezier(.2,.7,.2,1) both;transform-origin:50% 50%}
 @media (prefers-reduced-motion: reduce){[data-stage-item][data-focus-wrap]>*{animation:none}}
 @media (prefers-reduced-motion: reduce){[data-stage-item].ff-spot>*{animation:none;box-shadow:0 0 0 3px rgba(255,107,53,.85)!important}}
-[data-stage-item]>[data-link-zone],[data-stage-item].ff-lit>[data-link-zone],[data-stage-item].ff-spot>[data-link-zone],[data-stage-item].ff-peer-reading>[data-link-zone],[data-stage-item].ff-peer-landed>[data-link-zone]{animation:none!important;box-shadow:none!important}
-[data-stage-item]>[data-beat-tab],[data-stage-item].ff-lit>[data-beat-tab],[data-stage-item].ff-spot>[data-beat-tab],[data-stage-item].ff-peer-reading>[data-beat-tab],[data-stage-item].ff-peer-landed>[data-beat-tab]{animation:none!important;box-shadow:none!important}
+[data-stage-item]>[data-link-zone],[data-stage-item].ff-lit>[data-link-zone],[data-stage-item].ff-spot>[data-link-zone],[data-stage-item].ff-peer-reading>[data-link-zone],[data-stage-item].ff-processing>[data-link-zone],[data-stage-item].ff-peer-landed>[data-link-zone]{animation:none!important;box-shadow:none!important}
+[data-stage-item]>[data-beat-tab],[data-stage-item].ff-lit>[data-beat-tab],[data-stage-item].ff-spot>[data-beat-tab],[data-stage-item].ff-peer-reading>[data-beat-tab],[data-stage-item].ff-processing>[data-beat-tab],[data-stage-item].ff-peer-landed>[data-beat-tab]{animation:none!important;box-shadow:none!important}
 [data-stage-item].ff-lit [data-beat-tab] polygon,[data-stage-item].ff-spot [data-beat-tab] polygon{stroke:rgba(255,140,66,.95);stroke-width:3}
 [data-stage-item]>[data-strip-pick-hint]{animation:none!important;box-shadow:0 2px 8px rgba(0,0,0,.16)!important}
 [data-stage-item].ff-lit [data-beat-tab] svg,[data-stage-item].ff-spot [data-beat-tab] svg{filter:drop-shadow(0 0 6px rgba(255,140,66,.55));overflow:visible}
@@ -563,11 +674,12 @@ function IndexCard({ entity, attached, dark, orderNo, frameColor, dotColor, dim,
   const startResize = (e: React.PointerEvent<HTMLElement>) => {
     e.stopPropagation(); e.preventDefault();
     const x0 = e.clientX, y0 = e.clientY, w0 = w, h0 = h;
+    const lo = entity.type === 'character' ? { w: CHAR_MIN_W, h: CHAR_H } : SCENE_MIN;
     let last = { w: w0, h: h0 };
     const move = (ev: PointerEvent) => {
       last = {
-        w: Math.round(Math.min(SCENE_MAX.w, Math.max(SCENE_MIN.w, w0 + ev.clientX - x0))),
-        h: Math.round(Math.min(SCENE_MAX.h, Math.max(SCENE_MIN.h, h0 + ev.clientY - y0))),
+        w: Math.round(Math.min(SCENE_MAX.w, Math.max(lo.w, w0 + ev.clientX - x0))),
+        h: Math.round(Math.min(SCENE_MAX.h, Math.max(lo.h, h0 + ev.clientY - y0))),
       };
       setSizing(last);
     };
@@ -584,7 +696,8 @@ function IndexCard({ entity, attached, dark, orderNo, frameColor, dotColor, dim,
   const base = getEntityColor(entity.type as any) || '#888';
   const color = dark ? liftColor(base, 0.25) : base;
   const frame = beatColor ? shade(beatColor, dark) : frameColor ? shade(frameColor, dark) : color;
-  const body = String(entity.summary ?? entity.description ?? '').trim();
+  // A character is its name until the writer pulls the card open (Ben, 2026-11-18).
+  const body = entity.type === 'character' && h < CHAR_OPEN_H ? '' : String(entity.summary ?? entity.description ?? '').trim();
   const kicker = entity.type === 'event' ? 'Scene' : isBeat ? 'Beat' : entity.type.charAt(0).toUpperCase() + entity.type.slice(1);
   const isScene = entity.type === 'event' || entity.type === 'sequence';
   // The summary takes whatever the title leaves, in whole lines, ending on an
@@ -675,7 +788,7 @@ function IndexCard({ entity, attached, dark, orderNo, frameColor, dotColor, dim,
           </span>
         )}
       </div>
-      <div style={{ flexShrink: 0, fontSize: isScene ? 15 : 14, fontWeight: 650, lineHeight: 1.3, marginTop: 6, overflow: 'hidden', textOverflow: 'ellipsis', display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', ...(title ? {} : { opacity: .45, fontStyle: 'italic' }) }}>{title || unnamedTitle(entity.type)}</div>
+      <div style={{ flexShrink: 0, fontSize: isScene ? 15 : 14, fontWeight: 650, lineHeight: 1.3, marginTop: 6, overflow: 'hidden', textOverflow: 'ellipsis', display: '-webkit-box', WebkitLineClamp: entity.type === 'character' && h < CHAR_H_TALL ? 1 : 2, wordBreak: 'break-word', WebkitBoxOrient: 'vertical', ...(title ? {} : { opacity: .45, fontStyle: 'italic' }) }}>{title || unnamedTitle(entity.type)}</div>
       {/* Collapsed, the card is title and summary only (Ben, 2026-10-09): the
           draft, place, sticky and dump controls live on the focus. */}
       {body && !isBeat && (
@@ -733,8 +846,11 @@ export const worldWord = (kind: string) => (kind && kind !== 'other' ? `World ·
 /** A world strip's height, by its words (as a story strip's). */
 function worldHeight(entry: WorldEntry): number {
   // Each of the writer's lines starts a new one (FIL-699).
-  const lines = (entry.text || entry.title || '').split('\n').reduce((n, l) => n + Math.max(1, Math.ceil(l.length / 52)), 0);
-  return 34 + Math.max(1, lines) * 17;
+  // Measured on the board (2026-11-15): the serif face holds about 40
+  // characters a line at 19px; 52 at 17 under-counted a three-line quote and
+  // an imported world card was laid 4px into the scene under it.
+  const lines = (entry.text || entry.title || '').split('\n').reduce((n, l) => n + Math.max(1, Math.ceil(l.length / 40)), 0);
+  return 34 + Math.max(1, lines) * 19;
 }
 
 export type StickyPatch = { text?: string; label?: string; speaker?: string; /** A world strip's kind (2026-10-15). */ factKind?: string; worldKind?: string };
@@ -1287,6 +1403,9 @@ export function SandboxBoard({
   onStickyColor,
   onDeleteCard,
   onAddCast,
+  charArc,
+  focusSlide,
+  onFocusSlideDone,
   onTagSubplot,
   onUntagSubplot,
   onSetTransition,
@@ -1331,6 +1450,7 @@ export function SandboxBoard({
   lineLinks,
   onPlaceBeat,
   onInsertBetween,
+  onInsertBeatBetween,
   onMoveInLine,
   scenesLayout = 'grid',
   world,
@@ -1346,6 +1466,7 @@ export function SandboxBoard({
   peerShown,
   onFoldQuestion,
   peerReading = false,
+  processing = false,
   peerCardNote,
   peerSpot = null,
   peerSpotlight,
@@ -1355,6 +1476,7 @@ export function SandboxBoard({
   onUndoAnswer,
   undoBusyId,
   onAnswerQuestion,
+  onPeerDiscuss,
 }: {
   items: StageItem[];
   positions: Record<string, Pos>;
@@ -1420,6 +1542,19 @@ export function SandboxBoard({
   onDeleteCard?: (cardId: string) => void;
   /** Put a character in the focused scene's cast (2026-10-12). */
   onAddCast?: (sceneId: string, characterId: string) => void;
+  /** A CHARACTER'S ARC ON ITS CARD (Ben, 2026-11-13; the master's arc cascade,
+   *  the sandbox's way): on the character's Scenes, each scene carries a word
+   *  for what it does to them (their own arc's turn) and a note; Build arc
+   *  reads the run and fills the notes left empty. */
+  /** Open the next card on this pill (the strip's Open card on a character
+   *  lands on its Scenes, Ben 2026-11-13); told when it has. */
+  focusSlide?: string | null;
+  onFocusSlideDone?: () => void;
+  charArc?: {
+    onSetWord: (charId: string, sceneId: string, word: string) => void;
+    onSaveNote: (charId: string, sceneId: string, text: string) => void;
+    onBuild: (charId: string, sceneIds: string[]) => Promise<void>;
+  };
   /** Put a scene in a subplot, from either card's "+" (Ben, 2026-11-07). */
   onTagSubplot?: (arcId: string, sceneId: string) => void;
   /** Take a scene out of a subplot, from either card (Ben, 2026-11-07). */
@@ -1531,6 +1666,8 @@ export function SandboxBoard({
   onPlaceBeat?: (beatId: string, at: { before?: string; after?: string }) => void;
   /** A + on the thread: a new scene between these two, at this spot. */
   onInsertBetween?: (fromId: string, toId: string | null, at: Pos) => void;
+  /** The same + for a beat (Ben, 2026-11-14: the + asks Scene or Beat). Without it the + makes a scene. */
+  onInsertBeatBetween?: (fromId: string, toId: string | null, at: Pos) => void;
   /** sandbox-beats: a scene dropped in the Scenes grid goes to this place in the line (without it). */
   onMoveInLine?: (itemId: string, index: number, shown: string[], carry?: string[]) => void;
   /** The Scenes view's layout: the grid, the timeline (Ben, 2026-11-05), or
@@ -1558,6 +1695,8 @@ export function SandboxBoard({
   undoBusyId?: string | null;
   /** Answer typed on a Peer sticky: a sandbox dump on the card it hangs on. */
   onAnswerQuestion?: (q: SandboxFragment, cardId: string, text: string) => void;
+  /** Discuss a Peer question first (2026-11-13): the sticky grows into the discussion. */
+  onPeerDiscuss?: (q: SandboxFragment, from: DOMRect) => void;
   /** Why an answer cannot be sent yet (a dump in flight), if so. */
   answerBusy?: string;
   /** The Peer pill's reads by card, and the ask on a card (2026-10-20). */
@@ -1573,6 +1712,10 @@ export function SandboxBoard({
   onFoldQuestion?: (id: string) => void;
   /** The board pass at work: every card breathes in Peer blue. */
   peerReading?: boolean;
+  /** An import or dump still filling the board (Ben, 2026-11-14: "bring the
+   *  pulsing back ... so the user doesn't try to start work"): every card
+   *  wears the master's still-processing ring, in its own color. */
+  processing?: boolean;
   /** How the last ask on a card went, when there is something to say. */
   peerCardNote?: { cardId: string; text: string } | null;
   /** The question the Peer's receipt is on: it wears a pulsing ring. */
@@ -1989,28 +2132,52 @@ export function SandboxBoard({
   // A web label is placed for the wider of its two wordings, so it does not
   // jump when hovering a card turns it around.
   const webLabelW = useCallback((t: Tie) => Math.max(tieLabelW(tieLabel(t, t.from)), tieLabelW(tieLabel(t, t.to))), []);
-  const webPos = useMemo(() => {
-    if (!charactersMode) return new Map<string, Pos>();
+  // Tiered like the master's (characterTiers.ts): principals make the web,
+  // supporting players ring it or sit under it, the rest fold into a drawer.
+  const [minorOpen, setMinorOpen] = useState(false);
+  // The web is laid out for the window, not the board's visible height: that
+  // changes as the toolbar floats and docks on scroll, and the ring re-laid
+  // itself under the writer's eyes (Ben, 2026-11-14). Read on entering the view.
+  const webViewH = useMemo(() => (charactersMode && typeof window !== 'undefined' ? Math.max(560, window.innerHeight - 260) : 640), [charactersMode]);
+  const web = useMemo(() => {
+    const none = { pos: new Map<string, Pos>(), supportingHead: null as Pos | null, drawer: null as (Pos & { n: number }) | null };
+    if (!charactersMode) return none;
     const chars = items.filter((it) => it.kind === 'card' && it.entity.type === 'character').map((it) => it.id);
     const weight = new Map(chars.map((id) => [id, 0]));
-    for (const t of webTies) { weight.set(t.a, (weight.get(t.a) ?? 0) + 2); weight.set(t.b, (weight.get(t.b) ?? 0) + 2); }
-    for (const e of edges?.involves ?? []) if (weight.has(e.to)) weight.set(e.to, (weight.get(e.to) ?? 0) + 1);
-    const auto = webLayout({ ids: chars, ties: webTies.map((t) => ({ a: t.a, b: t.b, lw: webLabelW(t) })), weight, viewW: stageW, viewH, w: CHAR_W, h: CHAR_H });
-    if (!webSaved || !chars.some((id) => webSaved[id])) return auto;
+    const tieN = new Map<string, number>();
+    const presence = new Map<string, number>();
+    for (const t of webTies) {
+      weight.set(t.a, (weight.get(t.a) ?? 0) + 2); weight.set(t.b, (weight.get(t.b) ?? 0) + 2);
+      tieN.set(t.a, (tieN.get(t.a) ?? 0) + 1); tieN.set(t.b, (tieN.get(t.b) ?? 0) + 1);
+    }
+    for (const e of edges?.involves ?? []) if (weight.has(e.to)) { weight.set(e.to, (weight.get(e.to) ?? 0) + 1); presence.set(e.to, (presence.get(e.to) ?? 0) + 1); }
+    const sceneCount = items.filter((it) => it.kind === 'card' && it.entity.type === 'event').length;
+    const tiers = characterTiers({ ids: chars, sceneCount, presence, ties: tieN });
+    const ties = webTies.map((t) => ({ a: t.a, b: t.b, lw: webLabelW(t) }));
+    // A cast that fits one web keeps it: tiers are for a big cast (an import).
+    const flat = chars.length <= MAX_PRINCIPALS || (!tiers.supporting.length && !tiers.minor.length);
+    const laid = flat
+      ? { ...none, pos: webLayout({ ids: chars, ties, weight, viewW: stageW, viewH: webViewH, w: CHAR_W, h: CHAR_H }) }
+      : tieredWeb({ ...tiers, minorOpen, ties, weight, viewW: stageW, viewH: webViewH, w: CHAR_W, h: CHAR_H });
+    const shown = [...laid.pos.keys()];
+    if (!webSaved || !shown.some((id) => webSaved[id])) return laid;
     // The writer's arrangement first; anyone they have not placed yet (a
     // character made since) goes to the nearest open spot to where the
     // automatic layout would put them.
     const m = new Map<string, Pos>();
     const taken: Rect[] = [];
-    for (const id of chars) { const p = webSaved[id]; if (p) { m.set(id, p); taken.push({ x: p.x, y: p.y, w: CHAR_W, h: CHAR_H }); } }
-    for (const id of chars) {
+    for (const id of shown) { const p = webSaved[id]; if (p) { m.set(id, p); taken.push({ x: p.x, y: p.y, w: CHAR_W, h: CHAR_H }); } }
+    for (const id of shown) {
       if (m.has(id)) continue;
-      const a = auto.get(id) ?? { x: 0, y: 0 };
+      const a = laid.pos.get(id) ?? { x: 0, y: 0 };
       const p = freeSpotIn({ x: a.x - 360, y: a.y - 240, w: CHAR_W + 720, h: CHAR_H + 480 }, { w: CHAR_W, h: CHAR_H }, taken, 24);
       m.set(id, p); taken.push({ x: p.x, y: p.y, w: CHAR_W, h: CHAR_H });
     }
-    return m;
-  }, [charactersMode, items, webTies, edges, stageW, viewH, webLabelW, webSaved]);
+    return { ...laid, pos: m };
+  }, [charactersMode, items, webTies, edges, stageW, webViewH, webLabelW, webSaved, minorOpen]);
+  const webPos = web.pos;
+  // Ties drawn only between characters on the web (a folded minor one has none).
+  const webTiesShown = useMemo(() => webTies.filter((t) => webPos.has(t.a) && webPos.has(t.b)), [webTies, webPos]);
   webPosRef.current = webPos;
   const [webHover, setWebHover] = useState<string | null>(null);
   const worldView = useMemo(() => (worldMode ? worldColumns(items, stageW) : { pos: new Map<string, Pos>(), heads: [] }), [worldMode, items, stageW]);
@@ -2049,12 +2216,12 @@ export function SandboxBoard({
     if (!charactersMode) return new Map<string, Pos>();
     const cards: Rect[] = [];
     for (const id of webPos.keys()) { const p = posOf(id); if (p) cards.push({ x: p.x, y: p.y, w: CHAR_W, h: CHAR_H }); }
-    const lines = webTies.flatMap((t) => {
+    const lines = webTiesShown.flatMap((t) => {
       const pa = posOf(t.a), pb = posOf(t.b);
       return pa && pb ? [{ key: `${t.a}|${t.b}`, a: { x: pa.x + CHAR_W / 2, y: pa.y + CHAR_H / 2 }, b: { x: pb.x + CHAR_W / 2, y: pb.y + CHAR_H / 2 }, lw: webLabelW(t) }] : [];
     });
     return webLabelSpots(lines, cards);
-  }, [charactersMode, webPos, webTies, posOf, webLabelW]);
+  }, [charactersMode, webPos, webTiesShown, posOf, webLabelW]);
   const byId = useMemo(() => new Map(items.map((i) => [i.id, i])), [items]);
   // A template's scenes wear their place in the film (2026-10-14: the
   // chronology should read on the board, not only along the thread).
@@ -2076,6 +2243,20 @@ export function SandboxBoard({
   const [lineHover, setLineHover] = useState<string | null>(null);
   // Hovering a card offers the + on the line out of it (Ben, 2026-11-05).
   const [cardHover, setCardHover] = useState<string | null>(null);
+  // THE + ASKS (Ben, 2026-11-14: "a small pop-up ... where the user chooses
+  // between adding a scene or a beat"): where it was pressed, and what goes in.
+  const [plusMenu, setPlusMenu] = useState<{ from: string; to: string | null; card: Pos; x: number; y: number } | null>(null);
+  const plus = (from: string, to: string | null, card: Pos, x: number, y: number) => {
+    if (!onInsertBeatBetween) { onInsertBetween?.(from, to, card); return; }
+    setPlusMenu({ from, to, card, x, y });
+  };
+  useEffect(() => {
+    if (!plusMenu) return undefined;
+    const k = (e: KeyboardEvent) => { if (e.key === 'Escape') { e.stopPropagation(); setPlusMenu(null); } };
+    const down = (e: PointerEvent) => { if (!(e.target as Element)?.closest?.('[data-plus-menu]')) setPlusMenu(null); };
+    window.addEventListener('keydown', k, true); window.addEventListener('pointerdown', down, true);
+    return () => { window.removeEventListener('keydown', k, true); window.removeEventListener('pointerdown', down, true); };
+  }, [plusMenu]);
   const cardHoverTimer = useRef<number | null>(null);
   // Leaving a card waits a moment so the pointer can reach its +.
   const hoverCard = useCallback((id: string | null) => {
@@ -2292,13 +2473,14 @@ export function SandboxBoard({
       h = Math.max(h, p.y + s.h + 80);
     }
     for (const u of unfolded) { w = Math.max(w, u.pos.x + u.w + 80); h = Math.max(h, u.pos.y + u.h + 80); }
+    if (charactersMode && web.drawer) h = Math.max(h, web.drawer.y + 30 + 80);
     // Never smaller mid-drag (FIL-698): a board that shrinks under the hand
     // pulls the scroll back and everything shifts. It settles on the drop.
     const held = dragExtent.current;
     if (drag && held) { w = Math.max(w, held.w); h = Math.max(h, held.h); }
     dragExtent.current = drag ? { w, h } : null;
     return { w, h };
-  }, [items, posOf, minHeight, unfolded, scenesMode, charactersMode, worldMode, gridIndex, webPos, worldView, drag, stageW, viewH, tlLayout]);
+  }, [items, posOf, minHeight, unfolded, scenesMode, charactersMode, worldMode, gridIndex, webPos, worldView, drag, stageW, viewH, tlLayout, web.drawer]);
   // A VIEW STARTS AT THE TOP LEFT (FIL-704, Marko 2026-10-30: the Characters
   // view showed nothing with stickies out). The board kept the scroll of the
   // last layout, out where unfolded stickies or Peer questions were, and the
@@ -2543,6 +2725,17 @@ export function SandboxBoard({
     return m;
   }, [focused, writing, onUntagSubplot, slide]);
   const [outHover, setOutHover] = useState<string | null>(null);
+  const [arcBusy, setArcBusy] = useState<string | null>(null);
+  // Build arc under the hand: the notes it would fill light up.
+  const [arcHover, setArcHover] = useState(false);
+  useEffect(() => { setArcHover(false); }, [focused?.id]);
+  useEffect(() => {
+    if (!focused || !focusSlide) return;
+    const i = slides.findIndex((x) => x.id === focusSlide);
+    if (i >= 0) setSlideIdx(i);
+    onFocusSlideDone?.();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [focused?.id, focusSlide]);
   // The scene under the hand while a subplot is open in the strip.
   const [pickHover, setPickHover] = useState<string | null>(null);
   const outTimer = useRef<number | null>(null);
@@ -2573,6 +2766,8 @@ export function SandboxBoard({
   // lanes under the card in story order, joined by one solid thread, the
   // master's throughline cascade. No drag: the position is the meaning.
   const cascade = !!focused && !writing && focused.kind === 'card' && ['character', 'sequence', 'arc'].includes(focused.entity.type) && slide?.id === 'scenes';
+  // The character's arc: a note under each of its scenes, room made for it.
+  const arcOn = cascade && !!charArc && focused?.kind === 'card' && focused.entity.type === 'character';
   cascadeRef.current = cascade;
   // THE DRAFT'S MARGINS (Ben, 2026-10-13): a show/hide toggle each in the
   // draft's header. Stickies and cast start shown, locations hidden; the
@@ -2665,7 +2860,19 @@ export function SandboxBoard({
     return out;
   }, [focused, slide, onBoard, writing, writingSlides, marginOn, draftSatFor, draftSatKind, cascade, sceneOrder, peerByHomeAll]);
   const slotOf = useMemo(() => { const m = new Map<string, number>(); satellites.forEach((s, i) => { if (s.kind === 'item') m.set(s.id, i); }); return m; }, [satellites]);
-  const sizeOfSat = useCallback((s: Satellite): { w: number; h: number } => (s.kind === 'item' ? (byId.get(s.id) ? itemSize(byId.get(s.id)!) : { w: CHAR_W, h: CHAR_H }) : s.kind === 'ghost' ? { w: GHOST_W, h: GHOST_H } : s.kind === 'peer' ? peerSize(s.q) : { w: STICKY_SAT_W, h: Math.max(STICKY_SAT_H, stickyHeight(s.f) + 8) }), [byId, peerSize]);
+  // What each scene does to the open character, for the arc notes and the room they need.
+  const arcNotes = useMemo(() => {
+    const m = new Map<string, string>();
+    if (focused?.kind === 'card' && focused.entity.type === 'character') for (const x of edges?.involves ?? []) if (x.to === focused.id) m.set(x.from, String((x as any).development ?? ''));
+    return m;
+  }, [focused, edges]);
+  const arcNoteText = useCallback((sid: string) => arcNotes.get(sid) ?? '', [arcNotes]);
+  const sizeOfSat = useCallback((s: Satellite): { w: number; h: number } => {
+    const z = s.kind === 'item' ? (byId.get(s.id) ? itemSize(byId.get(s.id)!) : { w: CHAR_W, h: CHAR_H }) : s.kind === 'ghost' ? { w: GHOST_W, h: GHOST_H } : s.kind === 'peer' ? peerSize(s.q) : { w: STICKY_SAT_W, h: Math.max(STICKY_SAT_H, stickyHeight(s.f) + 8) };
+    if (!arcOn || (s.kind !== 'item' && s.kind !== 'ghost')) return z;
+    const sid = s.kind === 'item' ? s.id : s.row.id;
+    return { w: z.w, h: z.h + arcNoteRoom(arcNoteText(sid), z.w, 'What does this scene do to them?') };
+  }, [byId, peerSize, arcOn, arcNoteText]);
   // A ghost or sticky satellite the writer dragged, or is dragging.
   const [satDrag, setSatDrag] = useState<{ key: string; dx: number; dy: number; pos: Pos } | null>(null);
   const satDragRef = useRef<typeof satDrag>(null);
@@ -2846,10 +3053,25 @@ export function SandboxBoard({
   }, [byId, positions, pushed]);
   const onStagePointerDown = useCallback((e: React.PointerEvent) => {
     if (e.target === e.currentTarget) setOpenDump(null);
+    // ONE LAYER AT A TIME (Ben, 2026-12-02, after Otavio: "my instinct is to
+    // click off of it to close it. but that just jumps me back... and doesn't
+    // even save"). With a card open, a click on the bare board while something
+    // on it is being written (a sticky, an arc note, the card's own words)
+    // lets go of that and keeps it; the card stays open. The next click closes
+    // the card. Before, the card closed under the writing and took it along.
+    if (focused && e.target === e.currentTarget) {
+      const el = document.activeElement as HTMLElement | null;
+      const writingNow = !!el && el !== document.body && (e.currentTarget as HTMLElement).contains(el) && (el.matches('textarea, input, [contenteditable="true"]') || !!el.closest('[data-sticky-live], [data-inline-text]'));
+      if (writingNow || editingSat) {
+        try { el?.blur(); } catch { /* nothing held */ }
+        setEditingSat(null); setDraftSatFor(null);
+        return;
+      }
+    }
     if (focused && onFocus && e.target === e.currentTarget) onFocus(null);
     // A click on the bare board closes the card open in the strip (Ben, 2026-11-03).
     if (stripPick?.onClose && e.target === e.currentTarget) stripPick.onClose();
-  }, [focused, onFocus, stripPick]);
+  }, [focused, onFocus, stripPick, editingSat]);
   // The open dump: its stickies (loose, in a huddle, or on a card) light.
   const dumpOpen = useMemo(() => {
     const tok = openDump ? byId.get(openDump) : undefined;
@@ -3069,7 +3291,7 @@ export function SandboxBoard({
           const stroke = u.peer ? (dark ? 'rgba(125,211,240,.55)' : 'rgba(14,116,144,.42)') : (dark ? 'rgba(240,226,196,.45)' : 'rgba(122,90,24,.45)');
           return <path key={`ul:${u.key}`} data-unfold-line={u.key} d={`M${a.x},${a.y} C${c1} ${c2} ${b.x},${b.y}`} fill="none" stroke={stroke} strokeWidth={1.3} strokeLinecap="round" />;
         })}
-        {charactersMode && webTies.map((t) => {
+        {charactersMode && webTiesShown.map((t) => {
           const pa = posOf(t.a), pb = posOf(t.b);
           if (!pa || !pb) return null;
           const lit = webHover === t.a || webHover === t.b;
@@ -3102,11 +3324,11 @@ export function SandboxBoard({
         const bp = positions[cardHover];
         const color = dark ? 'rgba(118,168,249,.9)' : 'rgba(59,130,246,.85)';
         return (
-          <button type="button" data-grid-plus={cardHover} title="Add a scene here" aria-label="Add a scene here"
+          <button type="button" data-grid-plus={cardHover} title={onInsertBeatBetween ? undefined : "Add a scene here"} aria-label={onInsertBeatBetween ? "Add a scene or a beat here" : "Add a scene here"}
             onMouseEnter={() => { if (cardHoverTimer.current) { window.clearTimeout(cardHoverTimer.current); cardHoverTimer.current = null; } }}
             onMouseLeave={() => hoverCard(null)}
             onPointerDown={(e) => e.stopPropagation()}
-            onClick={(e) => { e.stopPropagation(); setCardHover(null); onInsertBetween(cardHover, next, bp ? { x: Math.round(bp.x + 40), y: Math.round(bp.y + 60) } : { x: 40, y: 40 }); }}
+            onClick={(e) => { e.stopPropagation(); setCardHover(null); plus(cardHover, next, bp ? { x: Math.round(bp.x + 40), y: Math.round(bp.y + 60) } : { x: 40, y: 40 }, sl.x + sw + sg / 2, sl.y + sh / 2); }}
             style={{ position: 'absolute', left: sl.x + sw + sg / 2 - 12, top: sl.y + sh / 2 - 12, width: 24, height: 24, boxSizing: 'border-box', borderRadius: '50%', zIndex: 6, cursor: 'pointer', padding: 0,
               display: 'flex', alignItems: 'center', justifyContent: 'center', border: `1.5px solid ${color}`, background: dark ? '#1e1e22' : '#fffdf7', color }}>
             <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden style={{ display: 'block' }}><path d="M6 1.5v9M1.5 6h9" stroke="currentColor" strokeWidth="2" strokeLinecap="round" /></svg>
@@ -3154,16 +3376,38 @@ export function SandboxBoard({
         if (!spot) return null;
         const sp = spot;
         return (
-          <button type="button" data-thread-plus={sp.key} title="Add a scene here" aria-label="Add a scene here"
+          <button type="button" data-thread-plus={sp.key} title={onInsertBeatBetween ? undefined : "Add a scene here"} aria-label={onInsertBeatBetween ? "Add a scene or a beat here" : "Add a scene here"}
             onMouseEnter={() => { if (cardHoverTimer.current) { window.clearTimeout(cardHoverTimer.current); cardHoverTimer.current = null; } if (lineHoverTimer.current) { window.clearTimeout(lineHoverTimer.current); lineHoverTimer.current = null; } }}
             onMouseLeave={() => { hoverLine(null); hoverCard(null); }}
             onPointerDown={(e) => e.stopPropagation()}
-            onClick={(e) => { e.stopPropagation(); setLineHover(null); setCardHover(null); onInsertBetween(sp.from, sp.to, { x: Math.max(0, Math.round(sp.at.x - SCENE_W / 2)), y: Math.max(0, Math.round(sp.at.y - SCENE_H / 2)) }); }}
+            onClick={(e) => { e.stopPropagation(); setLineHover(null); setCardHover(null); plus(sp.from, sp.to, { x: Math.max(0, Math.round(sp.at.x - SCENE_W / 2)), y: Math.max(0, Math.round(sp.at.y - SCENE_H / 2)) }, sp.at.x, sp.at.y); }}
             style={{ position: 'absolute', left: sp.at.x - 12, top: sp.at.y - 12, width: 24, height: 24, boxSizing: 'border-box', borderRadius: '50%', zIndex: 6, cursor: 'pointer', padding: 0,
               display: 'flex', alignItems: 'center', justifyContent: 'center',
               border: `1.5px solid ${sp.color}`, background: dark ? '#1e1e22' : '#fffdf7', color: sp.color }}>
             <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden style={{ display: 'block' }}><path d="M6 1.5v9M1.5 6h9" stroke="currentColor" strokeWidth="2" strokeLinecap="round" /></svg>
           </button>
+        );
+      })()}
+      {plusMenu && onInsertBetween && (() => {
+        const m = plusMenu;
+        const pick = (k: 'scene' | 'beat') => { setPlusMenu(null); if (k === 'beat') onInsertBeatBetween?.(m.from, m.to, m.card); else onInsertBetween(m.from, m.to, m.card); };
+        const row: React.CSSProperties = { display: 'flex', alignItems: 'center', gap: 9, width: '100%', textAlign: 'left', font: 'inherit', fontSize: 13, padding: '7px 10px', borderRadius: 6, border: 'none', background: 'transparent', color: dark ? '#e6e6ea' : '#1d2230', cursor: 'pointer' };
+        const hi = (e: React.MouseEvent<HTMLButtonElement>, on: boolean) => { e.currentTarget.style.background = on ? (dark ? '#26262c' : '#f6f2ea') : 'transparent'; };
+        return (
+          <div data-plus-menu role="menu" aria-label="Add here" onPointerDown={(e) => e.stopPropagation()}
+            style={{ position: 'absolute', left: m.x + 18, top: m.y - 14, zIndex: 40, minWidth: 168, padding: 5, borderRadius: 10, fontFamily: 'system-ui, sans-serif',
+              background: dark ? '#1e1e22' : '#fff', border: `1px solid ${dark ? '#2e2e35' : '#eee8dc'}`, boxShadow: '0 12px 32px rgba(30,24,14,.18)' }}>
+            <div style={{ fontSize: 10, fontWeight: 800, letterSpacing: '.6px', textTransform: 'uppercase', color: dark ? '#8a8a93' : '#8a8578', padding: '4px 10px 5px' }}>Add here</div>
+            <button type="button" role="menuitem" data-plus-pick="scene" onClick={() => pick('scene')} onMouseEnter={(e) => hi(e, true)} onMouseLeave={(e) => hi(e, false)} style={row}>
+              <span style={{ width: 9, height: 9, borderRadius: 2, background: '#3b82f6', flexShrink: 0 }} />Scene
+            </button>
+            {onInsertBeatBetween && (
+              <button type="button" role="menuitem" data-plus-pick="beat" onClick={() => pick('beat')} onMouseEnter={(e) => hi(e, true)} onMouseLeave={(e) => hi(e, false)} style={row}>
+                <span style={{ width: 9, height: 9, borderRadius: 2, background: '#5b21b6', flexShrink: 0 }} />Beat
+                <span style={{ marginLeft: 'auto', fontSize: 11, color: dark ? '#8a8a93' : '#8a8578' }}>takes the scenes after it</span>
+              </button>
+            )}
+          </div>
         );
       })()}
       {items.map((it) => {
@@ -3175,7 +3419,11 @@ export function SandboxBoard({
         const at = fly ? landingFrom! : isFocus && focusPos ? focusPos : isDragging && drag ? drag.pos : pendingDrop?.id === it.id ? pendingDrop.pos : focused ? pushed(it, p) : nudged(it.id, p);
         const isSpot = !!spot && (spot === it.id || (it.kind === 'group' && it.members.some((m) => m.id === spot)));
         const soft = !!focused && !isFocus && !sharp.has(it.id);
-        const offStage = (scenesMode && !gridIndex.has(it.id)) || (charactersMode && !webPos.has(it.id)) || (worldMode && !worldView.pos.has(it.id));
+        // A view shows its own kind only, but an open card's ring comes with it
+        // (2026-11-18: a scene opened from the Scenes view lost its cast; the
+        // lines ran out to cards that were never drawn).
+        const inView = !((scenesMode && !gridIndex.has(it.id)) || (charactersMode && !webPos.has(it.id)) || (worldMode && !worldView.pos.has(it.id)));
+        const offStage = !inView && !(focused && sharp.has(it.id));
         if (isFocus && (it.kind === 'card' || it.kind === 'world')) {
           return (
             <div
@@ -3249,7 +3497,7 @@ export function SandboxBoard({
             data-stage-item={it.id}
             data-soft={soft ? '1' : undefined}
             data-focus-member={slotOf.has(it.id) ? '1' : undefined}
-            className={isSpot ? 'ff-spot' : dumpOpen?.lit.has(it.id) || stripPick?.lit.has(it.id) ? 'ff-lit' : peerLanded.has(it.id) ? 'ff-peer-landed' : peerReading && it.kind === 'card' ? 'ff-peer-reading' : undefined}
+            className={isSpot ? 'ff-spot' : dumpOpen?.lit.has(it.id) || stripPick?.lit.has(it.id) ? 'ff-lit' : peerLanded.has(it.id) ? 'ff-peer-landed' : peerReading && it.kind === 'card' ? 'ff-peer-reading' : processing && it.kind === 'card' ? 'ff-processing' : undefined}
             onPointerDown={editingId && (it.id === editingId || (it.kind === 'group' && it.members.some((m) => m.id === editingId))) ? undefined : (e) => onPointerDown(e, it.id)}
             onPointerMove={isDragging ? onPointerMove : undefined}
             onPointerUp={onPointerUp}
@@ -3273,6 +3521,7 @@ export function SandboxBoard({
               // The sticky being written sits over its neighbours, with its formatting bar.
               zIndex: isDragging ? 20 : editingId === it.id ? 15 : isSpot ? 5 : sharp.has(it.id) ? 4 : it.kind === 'token' ? 2 : 1,
               touchAction: 'none',
+              ...(processing && it.kind === 'card' ? { ['--cb-sheen' as any]: hexToRgba(getEntityColor(it.entity.type as any) || '#ff8c42', 0.55) } : {}),
             }}
           >
             {isTemplateItem(it) && <TemplateTag dark={dark} />}
@@ -3289,7 +3538,7 @@ export function SandboxBoard({
               );
             })()}
             {it.kind === 'card' && <IndexCard entity={it.entity} attached={it.attached} dark={dark} orderNo={scenesMode && runIndex.has(it.id) ? runIndex.get(it.id)! + 1 : templateNo.get(it.id)} frameColor={colorIn(it.entity, paintSetId)} dotColor={colorIn(it.entity, colorSetId)} dim={dimOf(it.entity)} stripe={it.entity.type === 'event' ? (String((it.entity as any).beat_color ?? '') || undefined) : undefined} stripeTag={stripPick?.tags?.get(it.id)} tagColor={stripPick?.color} dots={sceneDots?.get(it.id)} place={scenePlace?.get(it.id)} colorSet={labelSet} onColor={onSetColor && (it.entity.type === 'event' || it.entity.type === 'sequence') ? (c) => onSetColor(it.id, c) : undefined} unfolded={(showStickies || !!openStickies?.has(it.id)) && unfolded.some((u) => u.parent === it.id)}
-              point={columns ? 'down' : scenesMode ? 'right' : beatPoint.get(it.id)} plainSize={scenesMode} forceSize={tlLayout?.get(it.id)} onResize={onStickyResize && it.entity.type === 'event' && !scenesMode && !focused && !charactersMode && !worldMode ? (size) => onStickyResize(it.id, size) : undefined} />}
+              point={columns ? 'down' : scenesMode ? 'right' : beatPoint.get(it.id)} plainSize={scenesMode && it.entity.type !== 'character'} forceSize={tlLayout?.get(it.id) ?? (charactersMode && it.entity.type === 'character' ? { w: CHAR_W, h: sizedCard(it.entity).h } : undefined)} onResize={onStickyResize && (it.entity.type === 'event' || it.entity.type === 'character') && !scenesMode && !focused && !charactersMode && !worldMode ? (size) => onStickyResize(it.id, size) : undefined} />}
             {it.kind === 'card' && (it.entity.type === 'event' || (onPlaceBeat && it.entity.type === 'sequence' && !(it.entity as any).beat_done)) && onReorderScene && !focused && !scenesMode && !charactersMode && !worldMode && (() => {
               // The dot only shows near the card's right edge, in the card's
               // own frame color (Ben, 2026-11-05: it stood out and competed
@@ -3355,7 +3604,42 @@ export function SandboxBoard({
       {focused && focusPos && !writing && (
         <div data-focus-orbit style={{ position: 'absolute', left: 0, top: 0, width: writing ? GHOST_W : focusW, transform: writing ? `translate(${Math.max(0, focusPos.x - 36 - GHOST_W)}px, ${focusPos.y}px)` : `translate(${focusPos.x}px, ${Math.max(4, focusPos.y - 46)}px)`, transition: 'transform 700ms cubic-bezier(.2,.7,.2,1), width 480ms ease', zIndex: 31 }}>
           <FocusChips vertical={writing} slides={writing ? writingSlides : slides} idx={writing ? (leftSlide ? writingSlides.indexOf(leftSlide) : -1) : Math.min(slideIdx, Math.max(0, slides.length - 1))} onPick={(i) => { if (writing) { const target = writingSlides[i]; const real = slides.indexOf(target); if (real >= 0) setSlideIdx(real); } else setSlideIdx(i); }} accent={focusAccent} dark={dark}
-            draft={!writing && focused.kind === 'card' && focused.entity.type === 'event' ? { drafted: String((focused.entity as any).has_script_text ?? '') === '1', onOpen: onWriteCard ? () => onWriteCard(focused.id) : undefined } : undefined}
+            // The "+" on the Stickies pill: a new sticky on this card, written in place.
+            onAddSticky={!writing && onAddSticky ? () => {
+              const si = slides.findIndex((x) => x.id === 'stickies');
+              if (si >= 0) setSlideIdx(si);
+              setDraftSatKind('sticky');
+              setDraftSatFor(focused.id);
+              setEditingSat(DRAFT_SAT_ID);
+            } : undefined}
+            extra={arcOn && focused.kind === 'card' ? (() => {
+              // BUILD ARC, LOUD (Ben, 2026-11-13: "barely noticed it"): filled in
+              // the card's colour, with how many notes it would fill; under the
+              // hand those empty notes light up.
+              const ids = satellites.map((x) => (x.kind === 'item' ? x.id : x.kind === 'ghost' ? x.row.id : '')).filter(Boolean);
+              const empty = ids.filter((sid) => !(edges?.involves ?? []).find((x) => x.from === sid && x.to === focused.id)?.development).length;
+              const busy = arcBusy === focused.id;
+              // The card's colour, deepened so white reads on it (amber is pale).
+              const deep = (() => { const m = /^#([0-9a-f]{6})$/i.exec(focusAccent); if (!m) return focusAccent; const n = parseInt(m[1], 16); const f = dark ? 0.9 : 0.72; const c = (v: number) => Math.round(v * f).toString(16).padStart(2, '0'); return `#${c(n >> 16)}${c((n >> 8) & 255)}${c(n & 255)}`; })();
+              return (
+                <button type="button" data-build-arc disabled={busy}
+                  onMouseEnter={() => setArcHover(true)} onMouseLeave={() => setArcHover(false)}
+                  onClick={() => { setArcBusy(focused.id); setArcHover(false); charArc!.onBuild(focused.id, ids).finally(() => setArcBusy(null)); }}
+                  title="Read their scenes in story order and fill the empty notes with what each does to them. Notes you wrote stay as they are."
+                  style={{ flexShrink: 0, height: CHIP_H, padding: '0 14px 0 11px', borderRadius: 999, cursor: busy ? 'progress' : 'pointer', font: 'inherit', fontFamily: 'system-ui, sans-serif', fontSize: 12.5, fontWeight: 700, whiteSpace: 'nowrap',
+                    display: 'inline-flex', alignItems: 'center', gap: 7, border: 'none', background: deep, color: '#fff',
+                    boxShadow: busy ? 'none' : `0 2px 10px ${focusAccent}66`, opacity: busy ? .75 : 1, animation: !busy && empty ? 'ffArcPulse 2.4s ease-in-out 3' : undefined }}>
+                  <style>{`@keyframes ffArcPulse{0%,100%{box-shadow:0 2px 10px ${focusAccent}66}50%{box-shadow:0 0 0 6px ${focusAccent}33,0 2px 10px ${focusAccent}66}}`}</style>
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2.2} strokeLinecap="round" strokeLinejoin="round" aria-hidden style={{ display: 'block' }}><path d="M3 17c3-1 4-9 8-9s4 6 7 6 3-3 3-3" /><path d="M17 5l1.5 1.5L20 5l-1.5-1.5z" /></svg>
+                  {busy ? 'Reading their scenes…' : 'Build arc'}
+                  {!busy && empty > 0 && <span data-build-arc-count style={{ minWidth: 18, height: 18, padding: '0 5px', boxSizing: 'border-box', borderRadius: 999, background: 'rgba(255,255,255,.28)', fontSize: 11, display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }} title={`${empty} empty note${empty === 1 ? '' : 's'}`}>{empty}</span>}
+                </button>
+              );
+            })() : undefined}
+            // The Draft button is off the row for now (Ben, 2026-11-18). The row
+            // still takes one and the draft screen is intact; it was this button's
+            // only door on the board, so pages are reached from Script until it returns.
+            draft={undefined}
             addTie={!writing && onSetTie && focused.kind === 'card' && focused.entity.type === 'character' ? (() => {
               const tied = new Set((slides.find((x) => x.id === 'relationships')?.rows ?? []).map((r) => r.id));
               return { options: cast.list.filter((c) => c.id !== focused.id && !tied.has(c.id)), onPick: (id: string) => {
@@ -3365,7 +3649,14 @@ export function SandboxBoard({
                 setTieEdit(id);
               } };
             })() : undefined}
-            addScene={!writing && onTagSubplot && focused.kind === 'card' && focused.entity.type === 'arc' && slides.some((x) => x.id === 'scenes') ? (() => {
+            addScene={!writing && onAddCast && focused.kind === 'card' && focused.entity.type === 'character' && slides.some((x) => x.id === 'scenes') ? (() => {
+              // Put them in another scene, in story order (the arc grows from here).
+              const inIt = new Set((slides.find((x) => x.id === 'scenes')?.rows ?? []).map((r) => r.id));
+              const rank = new Map(sceneOrder.map((id, k) => [id, k]));
+              const scenes = items.filter((i): i is Extract<StageItem, { kind: 'card' }> => i.kind === 'card' && i.entity.type === 'event' && !inIt.has(i.id))
+                .sort((a, b) => (rank.get(a.id) ?? 1e9) - (rank.get(b.id) ?? 1e9));
+              return { options: scenes.map((i) => ({ id: i.id, name: cardTitle(i.entity), color: '#3b82f6' })), onPick: (id: string) => onAddCast(id, focused.id) };
+            })() : !writing && onTagSubplot && focused.kind === 'card' && focused.entity.type === 'arc' && slides.some((x) => x.id === 'scenes') ? (() => {
               // The scenes not in this subplot yet, in story order.
               const inIt = new Set((slides.find((x) => x.id === 'scenes')?.rows ?? []).map((r) => r.id));
               const scenes = items.filter((i): i is Extract<StageItem, { kind: 'card' }> => i.kind === 'card' && i.entity.type === 'event');
@@ -3414,6 +3705,39 @@ export function SandboxBoard({
           </div>
         );
       })}
+      {arcOn && focused?.kind === 'card' && charArc && satellites.map((sat) => {
+        // THE ARC ON EACH SCENE: the word (their own arc's turn here) on the
+        // scene's edge, the note under it.
+        const sid = sat.kind === 'item' ? sat.id : sat.kind === 'ghost' ? sat.row.id : '';
+        const r = sid ? memberRect(sid) : null;
+        if (!r) return null;
+        const charId = focused.id;
+        const own = (allEntities ?? []).find((e) => e.type === 'arc' && !e.deleted_at && String((e as any).character_id ?? '') === charId);
+        const cur = own ? String((((edges as any)?.evokes ?? []) as any[]).find((x) => x.arc_id === own.id && x.event_id === sid)?.transition ?? '') : '';
+        const scene = (allEntities ?? []).find((e) => e.id === sid);
+        const allowed = EVOKES_TRANSITIONS_BY_NARRATIVE_STATUS[String(scene?.narrative_status ?? 'on_screen')] ?? EVOKES_TRANSITIONS;
+        const options = [...allowed.filter((w) => w !== cur).map((w) => ({ id: w, name: w })), ...(cur ? [{ id: '', name: 'None' }] : [])];
+        const dev = (edges?.involves ?? []).find((x) => x.from === sid && x.to === charId);
+        const ink = dark ? '#c8c8d0' : '#3d4250';
+        const stop = (e: React.SyntheticEvent) => e.stopPropagation();
+        return (
+          <ArcNote key={`note:${sid}:${dev?.development ?? ''}`} x={r.x} y={r.y + r.h + ARC_NOTE_GAP} w={r.w} dark={dark} accent={focusAccent}
+            text={String(dev?.development ?? '')} read={!!dev?.development && String((dev as any)?.development_author ?? '') === 'peer'}
+            placeholder={`What does this scene do to ${cardTitle(focused.entity)}?`}
+            glow={arcHover && !dev?.development}
+            onSave={(t) => charArc.onSaveNote(charId, sid, t)}
+            // THE TURN, IN THE NOTE'S FOOT (Ben, 2026-11-13: in the note's row;
+            // 2026-12-02: on the sticky itself). Empty, it offers to mark a turn.
+            foot={(
+              <span data-arc-word={sid} onPointerDown={stop} onPointerUp={stop} onClick={stop} style={{ display: 'inline-flex' }}>
+                <AddPick dark={dark} options={options} onPick={(w) => charArc.onSetWord(charId, sid, w)} title={`How this scene turns ${cardTitle(focused.entity)}'s arc`} testAttr="data-arc-word-pick"
+                  find="Find a word" none="No word like that." verb="Set" noDot
+                  trigger={{ label: cur || '+ Mark a turn', style: { height: 24, padding: '0 10px', boxSizing: 'border-box', borderRadius: 999, cursor: 'pointer', font: 'inherit', fontFamily: 'system-ui, sans-serif', fontSize: 11.5, fontWeight: cur ? 700 : 600, whiteSpace: 'nowrap',
+                    border: `1px solid ${cur ? focusAccent : (dark ? 'rgba(246,244,238,.35)' : 'rgba(59,58,51,.28)')}`, background: cur ? (dark ? '#1e1e22' : '#fff') : 'transparent', color: cur ? ink : (dark ? 'rgba(246,244,238,.8)' : 'rgba(59,58,51,.75)') } }} />
+              </span>
+            )} />
+        );
+      })}
       {focused && outHover && outOf.has(outHover) && onUntagSubplot && (() => {
         const t = outOf.get(outHover)!;
         const r = memberRect(outHover);
@@ -3460,6 +3784,7 @@ export function SandboxBoard({
                       fresh={!!peerFresh?.has(s.q.id)}
                       spot={peerSpot === s.q.id}
                       onAnswer={onAnswerQuestion ? (text) => onAnswerQuestion(s.q, focused?.id ?? '', text) : undefined}
+                      onDiscuss={onPeerDiscuss ? (r) => onPeerDiscuss(s.q, r) : undefined}
                       onUndo={onUndoAnswer ? () => onUndoAnswer(s.q.id) : undefined}
                       undoBusy={undoBusyId === s.q.id}
                       onDismiss={onDismissQuestion ? () => onDismissQuestion(s.q.id) : undefined}
@@ -3506,6 +3831,7 @@ export function SandboxBoard({
                   spot={peerSpot === u.f.id}
                   onFold={onFoldQuestion && peerShown?.has(u.f.id) ? () => onFoldQuestion(u.f.id) : undefined}
                   onAnswer={onAnswerQuestion ? (text) => onAnswerQuestion(u.f, home?.id ?? '', text) : undefined}
+                  onDiscuss={onPeerDiscuss ? (r) => onPeerDiscuss(u.f, r) : undefined}
                   onUndo={onUndoAnswer ? () => onUndoAnswer(u.f.id) : undefined}
                   undoBusy={undoBusyId === u.f.id}
                   onDismiss={onDismissQuestion ? () => onDismissQuestion(u.f.id) : undefined}
@@ -3678,7 +4004,7 @@ export function SandboxBoard({
           onRemove={() => { onRemoveTie?.(l.tie!); setTieEdit(null); }}
         />
       ) : null))}
-      {charactersMode && webTies.map((t) => {
+      {charactersMode && webTiesShown.map((t) => {
         const pa = posOf(t.a), pb = posOf(t.b);
         if (!pa || !pb) return null;
         const key = `${t.a}|${t.b}`;
@@ -3708,6 +4034,19 @@ export function SandboxBoard({
       )}
       {charactersMode && webPos.size === 0 && (
         <div style={{ position: 'absolute', left: 32, top: 32, maxWidth: 380, fontSize: 13.5, lineHeight: 1.5, color: dark ? '#9a9aa4' : '#777' }}>No characters on this board yet.</div>
+      )}
+      {charactersMode && web.supportingHead && (
+        <div data-cast-tier="supporting" style={{ position: 'absolute', left: 0, top: 0, transform: `translate(calc(${web.supportingHead.x}px - 50%), ${web.supportingHead.y}px)`, fontFamily: 'system-ui, sans-serif', fontSize: 10.5, fontWeight: 800, letterSpacing: '.7px', textTransform: 'uppercase', color: dark ? '#9a9aa4' : '#8a8578', whiteSpace: 'nowrap', pointerEvents: 'none' }}>Supporting</div>
+      )}
+      {charactersMode && web.drawer && (
+        <button type="button" data-minor-cast={minorOpen ? 'open' : 'closed'} onPointerDown={(e) => e.stopPropagation()} onClick={() => setMinorOpen((v) => !v)}
+          title={minorOpen ? 'Fold the minor cast away' : 'Everyone with few scenes and no ties. Open to lay them out here.'}
+          style={{ position: 'absolute', left: 0, top: 0, transform: `translate(calc(${web.drawer.x}px - 50%), ${web.drawer.y}px)`, display: 'inline-flex', alignItems: 'center', gap: 8, height: 30, padding: '0 14px', borderRadius: 999, cursor: 'pointer', fontFamily: 'system-ui, sans-serif', fontSize: 12.5, fontWeight: 650, whiteSpace: 'nowrap',
+            border: `1px solid ${dark ? '#3a3a42' : '#e1d6c2'}`, background: dark ? '#1e1e22' : '#fffdf7', color: dark ? '#e6e6ea' : '#3d3f45', boxShadow: '0 2px 8px rgba(60,40,10,.08)', zIndex: 3 }}>
+          <span>Minor cast</span>
+          <span style={{ fontSize: 11, fontWeight: 700, padding: '1px 7px', borderRadius: 999, background: dark ? '#2e2e35' : '#f1ebdd', color: dark ? '#c8c8d0' : '#6b6558' }}>{web.drawer.n}</span>
+          <svg width="10" height="10" viewBox="0 0 12 12" aria-hidden style={{ transform: minorOpen ? 'rotate(180deg)' : 'none', transition: 'transform 160ms ease' }}><path d="M2.5 4.5 6 8l3.5-3.5" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" /></svg>
+        </button>
       )}
       {charactersMode && webPos.size > 1 && webTies.length === 0 && (
         <div style={{ position: 'absolute', left: 32, top: 24, maxWidth: 420, fontSize: 12.5, lineHeight: 1.5, color: dark ? '#9a9aa4' : '#777' }}>No ties yet. Drag one character onto another to tie them.</div>

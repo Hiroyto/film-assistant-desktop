@@ -6,10 +6,12 @@
 // gaps"). The template's weave (sandboxTemplates.tsx templateLayout), for
 // any dump:
 //
+//   - the leads (in enough scenes to carry the story) in a row on top, most
+//     scenes first;
 //   - story and world notes along the top of the new block;
 //   - the scenes weave in story order, three across then back, each one a
 //     little higher or lower than its neighbour, so the thread winds through;
-//   - each character in a gap beside the first scene they are in (a scene
+//   - every other character in a gap beside the first scene they are in (a scene
 //     already on the board counts), never on the thread or another card;
 //   - a sticky or group beside the card it is about, in the gaps left; the
 //     rest at the right edge of the weave.
@@ -19,6 +21,7 @@
 // them. `order` is the reading order the cards stream in.
 
 import { itemSize, rawTitle, type Pos, type StageItem } from './sandboxBoard';
+import { MAX_PRINCIPALS, tierFloors } from './characterTiers';
 
 type Rect = { x: number; y: number; w: number; h: number };
 
@@ -43,7 +46,7 @@ export interface StoryLayoutInput {
   origin?: number;
 }
 
-const LEFT = 24, TOP = 24;
+const EDGE = 24, TOP = 24;
 /** Where a weave starts on an empty board (the page's fallback origin). */
 export const WEAVE_TOP = TOP;
 const wob = (i: number, amp: number) => (((i * 37 + 11) % 9) - 4) * (amp / 4);
@@ -87,7 +90,50 @@ export function storyLayout({ items, fresh, placed, sceneOrder, involves, boardW
     return null;
   };
   const topRow = freshItems.filter((it) => it.kind === 'world' || (it.kind === 'sticky' && it.fragment.kind === 'story') || ((it.kind === 'sticky' || it.kind === 'group') && !anchorFor(it) && (it.kind === 'group' ? it.badge?.kind === 'world' : !!it.fragment.worldKind)));
+  // THE LEADS SIT ON TOP (Ben, 2026-11-18: "the more important characters
+  // float to the top, instead of tagging to the introduction"): whoever is in
+  // enough of the scenes to carry the story, most scenes first, in a row over
+  // everything else. The rest of the cast stays beside the first scene they
+  // are in. A short dump has no leads by this count, so nothing changes there.
+  const presence = new Map<string, number>();
+  const sceneIdSet = new Set(items.filter(isScene).map((it) => it.id));
+  for (const e of involves) if (sceneIdSet.has(e.from)) presence.set(e.to, (presence.get(e.to) ?? 0) + 1);
+  const leadFloor = tierFloors(sceneIdSet.size).principal;
+  const leads = freshItems
+    .filter((it) => it.kind === 'card' && it.entity.type === 'character' && (presence.get(it.id) ?? 0) >= leadFloor)
+    .sort((a, b) => (presence.get(b.id) ?? 0) - (presence.get(a.id) ?? 0) || a.id.localeCompare(b.id))
+    .slice(0, MAX_PRINCIPALS);
+  const leadIds = new Set(leads.map((it) => it.id));
+  // The weave's geometry first: its width decides where the whole block
+  // starts, the rows along the top included.
+  const rank = new Map(sceneOrder.map((id, i) => [id, i]));
+  const scenes = freshItems.filter(isScene).sort((a, b) => (rank.get(a.id) ?? 1e6) - (rank.get(b.id) ?? 1e6));
+  const sz = scenes.length ? itemSize(scenes[0]) : { w: 300, h: 140 };
+  // Across: three at most, tightened to fit the visible width, a margin on
+  // the left for the people at the weave's turns.
+  let perBand = Math.max(2, Math.min(3, Math.floor((boardW - EDGE - sz.w) / (sz.w + 64)) + 1));
+  const margin = (n: number) => Math.min(170, Math.max(24, boardW - EDGE - sz.w - (n - 1) * (sz.w + 24) - 24));
+  let stepX = Math.min(sz.w + 64, (boardW - EDGE - margin(perBand) - sz.w) / Math.max(1, perBand - 1));
+  if (stepX < sz.w + 24 && perBand > 2) { perBand = 2; stepX = Math.min(sz.w + 64, (boardW - EDGE - margin(2) - sz.w)); }
+  // CENTRED ON A WIDE BOARD (2026-12-01): the block is laid at its own width
+  // (the margin for the people at the turns, the weave, the strip at the
+  // right edge for the notes) and a board wider than that has the spare
+  // room split either side, so it sits in the middle instead of hugging the
+  // left edge (on the desktop at 1920 px a third of the board stayed empty
+  // on the right). Everything beside a scene follows it; at the design
+  // width (1440) nothing moves.
+  const shift = Math.max(0, Math.floor((boardW - (EDGE + margin(perBand) + (perBand - 1) * stepX + sz.w + 240)) / 2));
+  const LEFT = EDGE + shift;
+  const WEAVE_X = LEFT + margin(perBand);
   let wx = LEFT, wy = blockTop, rowH = 0;
+  leads.forEach((it) => {
+    const z = itemSize(it);
+    if (wx > LEFT && wx + z.w > boardW) { wx = LEFT; wy += rowH + 20; rowH = 0; }
+    put(it, { x: wx, y: wy });
+    wx += z.w + 24;
+    rowH = Math.max(rowH, z.h);
+  });
+  if (leads.length && topRow.length) { wx = LEFT; wy += rowH + 28; rowH = 0; }
   topRow.forEach((it, i) => {
     const z = itemSize(it);
     if (wx > LEFT && wx + z.w > boardW) { wx = LEFT + 40; wy += rowH + 24; rowH = 0; }
@@ -95,23 +141,14 @@ export function storyLayout({ items, fresh, placed, sceneOrder, involves, boardW
     wx += z.w + 28 + Math.abs(wob(i + 5, 16));
     rowH = Math.max(rowH, z.h);
   });
-  const minY = topRow.length ? wy + rowH + 24 : blockTop;
+  const hasTop = topRow.length > 0 || leads.length > 0;
+  const minY = hasTop ? wy + rowH + 24 : blockTop;
   // A weave laid again starts where it was; only a new block keeps clear of
   // what is above it (2026-11-04: the gap was added on every slide, so the
   // weave sank 120px a dump).
-  const top = topRow.length ? wy + rowH + 64 : origin !== undefined ? blockTop : blockTop + (rects.length ? 120 : 40);
+  const top = hasTop ? wy + rowH + 64 : origin !== undefined ? blockTop : blockTop + (rects.length ? 120 : 40);
 
   // The scenes weave in story order.
-  const rank = new Map(sceneOrder.map((id, i) => [id, i]));
-  const scenes = freshItems.filter(isScene).sort((a, b) => (rank.get(a.id) ?? 1e6) - (rank.get(b.id) ?? 1e6));
-  const sz = scenes.length ? itemSize(scenes[0]) : { w: 300, h: 140 };
-  // Across: three at most, tightened to fit the visible width, a margin on
-  // the left for the people at the weave's turns.
-  let perBand = Math.max(2, Math.min(3, Math.floor((boardW - LEFT - sz.w) / (sz.w + 64)) + 1));
-  const margin = (n: number) => Math.min(170, Math.max(24, boardW - LEFT - sz.w - (n - 1) * (sz.w + 24) - 24));
-  let stepX = Math.min(sz.w + 64, (boardW - LEFT - margin(perBand) - sz.w) / Math.max(1, perBand - 1));
-  if (stepX < sz.w + 24 && perBand > 2) { perBand = 2; stepX = Math.min(sz.w + 64, (boardW - LEFT - margin(2) - sz.w)); }
-  const WEAVE_X = LEFT + margin(perBand);
   // Down: the bands close up to fit the visible height when they can, but
   // never so tight that a person cannot sit between them.
   const bands = Math.ceil(scenes.length / perBand);
@@ -245,7 +282,7 @@ export function storyLayout({ items, fresh, placed, sceneOrder, involves, boardW
   // Characters beside the first scene they are in (new or already there).
   const sceneRank = (id: string) => rank.get(id) ?? 1e6;
   const scenesOf = (charId: string) => involves.filter((e) => e.to === charId && items.some((x) => x.id === e.from && isScene(x))).map((e) => e.from).sort((a, b) => sceneRank(a) - sceneRank(b));
-  const chars = freshItems.filter((it) => it.kind === 'card' && !isScene(it)).sort((a, b) => sceneRank(scenesOf(a.id)[0] ?? '') - sceneRank(scenesOf(b.id)[0] ?? ''));
+  const chars = freshItems.filter((it) => it.kind === 'card' && !isScene(it) && !leadIds.has(it.id)).sort((a, b) => sceneRank(scenesOf(a.id)[0] ?? '') - sceneRank(scenesOf(b.id)[0] ?? ''));
   chars.forEach((it, i) => placeNear(it, scenesOf(it.id), i));
 
   // Stickies and groups beside what they are about; the rest at the edge.
@@ -256,7 +293,7 @@ export function storyLayout({ items, fresh, placed, sceneOrder, involves, boardW
 
   // Reading order to stream in: the top notes, the scenes along the thread,
   // the people, then the notes in their gaps.
-  const order = [...topRow, ...scenes, ...chars, ...notes].map((it) => it.id).filter((id) => out[id]);
+  const order = [...leads, ...topRow, ...scenes, ...chars, ...notes].map((it) => it.id).filter((id) => out[id]);
   return { pos: out, order, origin: blockTop };
 }
 

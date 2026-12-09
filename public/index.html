@@ -29,6 +29,65 @@
     />
     <link rel="canonical" href="https://filmassistant.io/" />
 
+    <!-- Structured data: what FilmAssistant is, for search engines and AI
+         assistants. Keep offers in step with the landing pricing section and
+         the beta end date with the landing beta banner. -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@graph": [
+        {
+          "@type": "Organization",
+          "@id": "https://filmassistant.io/#org",
+          "name": "FilmAssistant",
+          "url": "https://filmassistant.io/",
+          "logo": "https://filmassistant.io/app-head-512.png",
+          "email": "ben@filmassistant.io"
+        },
+        {
+          "@type": "SoftwareApplication",
+          "@id": "https://filmassistant.io/#app",
+          "name": "FilmAssistant",
+          "url": "https://filmassistant.io/",
+          "applicationCategory": "BusinessApplication",
+          "applicationSubCategory": "Screenwriting software",
+          "operatingSystem": "Web, macOS, Windows",
+          "description": "Screenwriting software that outlines as you write. Write in FilmAssistant or keep writing in Final Draft, and a board of your story builds from your own pages: scenes, characters, subplots and arcs, kept in sync as you revise. The FilmAssistant Peer reads the whole story and gives notes when you ask. It never writes pages.",
+          "publisher": { "@id": "https://filmassistant.io/#org" },
+          "offers": [
+            {
+              "@type": "Offer",
+              "name": "Free beta (full access)",
+              "price": "0",
+              "priceCurrency": "USD",
+              "validThrough": "2026-12-15"
+            },
+            {
+              "@type": "Offer",
+              "name": "Member",
+              "price": "8",
+              "priceCurrency": "USD",
+              "priceSpecification": { "@type": "UnitPriceSpecification", "price": "8", "priceCurrency": "USD", "unitCode": "MON" }
+            },
+            {
+              "@type": "Offer",
+              "name": "Super",
+              "price": "20",
+              "priceCurrency": "USD",
+              "priceSpecification": { "@type": "UnitPriceSpecification", "price": "20", "priceCurrency": "USD", "unitCode": "MON" }
+            },
+            {
+              "@type": "Offer",
+              "name": "Tokens (one-time top-up)",
+              "price": "12",
+              "priceCurrency": "USD"
+            }
+          ]
+        }
+      ]
+    }
+    </script>
+
     <!-- Open Graph / Twitter -->
     <meta property="og:type" content="website" />
     <meta property="og:url" content="https://filmassistant.io/" />

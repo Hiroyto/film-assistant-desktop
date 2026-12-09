@@ -295,3 +295,21 @@ test('Sequences and Subplots cannot be renamed; old default names read as Custom
   expect(setNameOf('')).toBe('Custom labels');
   expect(setNameOf('Acts')).toBe('Acts');
 });
+
+test('the Characters set: who is followed, their scenes in story order, their own arc\'s words, the next free colour', () => {
+  const { charactersFrom, nextCharacterColor } = require('./storylineLabels');
+  const ents: any[] = [
+    { id: 'c1', type: 'character', working_name: 'Trinity', set_colors: { characters: '#be123c' } },
+    { id: 'c2', type: 'character', working_name: 'Neo', set_colors: { characters: '#7e22ce' } },
+    { id: 'c3', type: 'character', working_name: 'Cypher' },
+    { id: 's1', type: 'event', state: 'parked' }, { id: 's2', type: 'event', state: 'parked' }, { id: 's3', type: 'event', state: 'parked' },
+    { id: 'a1', type: 'arc', character_id: 'c2' },
+  ];
+  const edges: any = { involves: [{ from: 's2', to: 'c1' }, { from: 's1', to: 'c1' }, { from: 's3', to: 'c2' }, { from: 's1', to: 'c3' }], evokes: [{ event_id: 's3', arc_id: 'a1', transition: 'turns' }] };
+  const rank = (id: string) => ({ s1: 0, s2: 1, s3: 2 } as Record<string, number>)[id] ?? 9;
+  const chips = charactersFrom(ents, edges, rank, (e: any) => e.working_name);
+  expect(chips.map((c: any) => c.name)).toEqual(['Trinity', 'Neo']);
+  expect(chips[0].scenes.map((x: any) => x.id)).toEqual(['s1', 's2']);
+  expect(chips[1].scenes).toEqual([{ id: 's3', transition: 'turns' }]);
+  expect(['#be123c', '#7e22ce']).not.toContain(nextCharacterColor(chips));
+});

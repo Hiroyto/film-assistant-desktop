@@ -204,3 +204,37 @@ test('what sits above the first row of scenes lines up along the top (2026-11-08
   expect(over).toContain('A1');
   expect(new Set(over.map((id: string) => at[id].y)).size).toBe(1);
 });
+
+test('on a board wider than the weave the block sits in the middle; at the design width nothing moves', () => {
+  const { templateLayout } = require('./sandboxTemplates');
+  const { itemSize } = require('./sandboxBoard');
+  const card = (id: string, type: string) => ({ kind: 'card', id, entity: { id, type, template: '1', working_title: id, working_name: id }, attached: [] });
+  const scenes = Array.from({ length: 8 }, (_, i) => card(`s${i + 1}`, 'event'));
+  const items = [card('c1', 'character'), ...scenes];
+  const order = scenes.map((x) => x.id);
+  const involves = [{ from: 's1', to: 'c1' }];
+  const span = (at: Record<string, { x: number; y: number }>) => {
+    const xs = scenes.map((s) => [at[s.id].x, at[s.id].x + itemSize(s as any).w]);
+    return { left: Math.min(...xs.map((p) => p[0])), right: Math.max(...xs.map((p) => p[1])) };
+  };
+  const narrow = templateLayout(items, order, involves, 1440);
+  const wide = templateLayout(items, order, involves, 1816);
+  const n = span(narrow), w = span(wide);
+  // The design width: the weave starts by the left edge, as it always has, and fills the board.
+  expect(n.left).toBeLessThan(80);
+  expect(Math.abs((n.left + n.right) / 2 - 1440 / 2)).toBeLessThan(60);
+  // The wide board: the same weave, moved in so it sits in the middle.
+  expect(w.right - w.left).toBe(n.right - n.left);
+  expect(w.left - n.left).toBeGreaterThan(150);
+  expect(Math.abs((w.left + w.right) / 2 - 1816 / 2)).toBeLessThan(60);
+  // The cast follows the weave: the person beside scene one is beside it on both boards.
+  expect(wide.c1.x - narrow.c1.x).toBe(wide.s1.x - narrow.s1.x);
+  expect(wide.c1.y).toBe(narrow.c1.y);
+  // A later batch of the same weave, laid against the first one, carries on in line.
+  const more = Array.from({ length: 3 }, (_, i) => card(`s${i + 9}`, 'event'));
+  const fixed: Record<string, { x: number; y: number; w: number; h: number }> = {};
+  for (const s of scenes) fixed[s.id] = { ...wide[s.id], ...itemSize(s as any) };
+  const next = templateLayout([...items, ...more], [...order, ...more.map((x) => x.id)], involves, 1816, { only: (it: any) => more.some((m) => m.id === it.id), top: 24, fixed, weaveFrom: new Set(order) });
+  const cols = new Set([...scenes, ...more].map((s) => Math.round(((next[s.id] ?? wide[s.id]).x - w.left) / 360)));
+  expect([...cols].every((c) => c >= 0 && c <= 3)).toBe(true);
+});

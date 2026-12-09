@@ -3,7 +3,7 @@
 /* eslint-disable testing-library/no-node-access, testing-library/no-container */
 import React from 'react';
 import { render, screen, fireEvent } from '@testing-library/react';
-import { SandboxBoard, defaultLayout, dumpNumbers, freeSpotIn, losesOnDemote, nudgeClear, sourceRanges, stageItemsFrom, worldColumns, wrapAround } from './sandboxBoard';
+import { SandboxBoard, arcNoteHeight, cardSize, charCard, defaultLayout, itemSize, dumpNumbers, freeSpotIn, losesOnDemote, nudgeClear, sourceRanges, stageItemsFrom, worldColumns, wrapAround } from './sandboxBoard';
 import { ThemeCtx } from './theme';
 import { bareLine, quotedLine } from './dialogue';
 import type { ProjectEntity, SandboxFragment } from '../../../lib/freeformApi';
@@ -87,6 +87,43 @@ test('the vocabulary budget holds on the board', () => {
   for (const el of Array.from(container.querySelectorAll('[title]'))) expect(el.getAttribute('title')).not.toMatch(FORBIDDEN);
 });
 
+test('a character card on the board is its name only; a scene keeps its summary', () => {
+  const items = stageItemsFrom({ entities, fragments, badges: [], precedes });
+  const pos = defaultLayout(items, {}, { w: 1300 });
+  const { container, unmount } = render(
+    <ThemeCtx.Provider value="light">
+      <SandboxBoard items={items} positions={pos} onMove={() => {}} />
+    </ThemeCtx.Provider>,
+  );
+  const text = container.textContent ?? '';
+  expect(text).toContain('Orrin');
+  expect(text).toContain('The daughter');
+  expect(text).not.toContain('A night watchman at a shuttered cannery');
+  expect(text).not.toContain('Stopped calling.');
+  expect(text).toContain('He stands at the last door with his hand on it.');
+  expect(cardSize('character').h).toBeLessThan(cardSize('event').h / 2);
+  // The card hugs its name: a short one is narrower than a long one, and a
+  // name past one line gets the full width and a second line.
+  expect(charCard('Orrin').w).toBeLessThan(charCard('The lighthouse keeper').w);
+  expect(charCard('Jo').w).toBe(104);
+  expect(charCard('The surveyor from the northern office')).toEqual({ w: 220, h: 82 });
+  unmount();
+});
+
+test('a character card pulled open by its corner shows its description; let go small, it is its name again', () => {
+  const open = entities.map((e) => (e.id === 'c2' ? ({ ...e, card_size: { w: 240, h: 130 } } as ProjectEntity) : e));
+  const items = stageItemsFrom({ entities: open, fragments, badges: [], precedes });
+  expect(itemSize(items.find((i) => i.id === 'c2')!)).toEqual({ w: 240, h: 130 });
+  const pos = defaultLayout(items, {}, { w: 1300 });
+  const { container, unmount } = render(<SandboxBoard items={items} positions={pos} onMove={() => {}} onStickyResize={() => {}} />);
+  expect(container.textContent).toContain('Stopped calling.');
+  expect(container.textContent).not.toContain('A night watchman at a shuttered cannery');
+  unmount();
+  const shut = entities.map((e) => (e.id === 'c2' ? ({ ...e, card_size: { w: 240, h: 70 } } as ProjectEntity) : e));
+  const again = stageItemsFrom({ entities: shut, fragments, badges: [], precedes });
+  expect(itemSize(again.find((i) => i.id === 'c2')!)).toEqual(charCard('The daughter'));
+});
+
 test('writes light and dark renders when asked', () => {
   const dir = process.env.SANDBOX_DUMP_HTML;
   if (!dir) return;
@@ -152,12 +189,12 @@ test('the focus: a click asks for it; the card holds its own words, the chips fl
   rerender(<SandboxBoard items={items} positions={pos} onMove={() => {}} focusId="e1" onFocus={onFocus} onOpenCard={onOpenCard} allEntities={entities} edges={edges} />);
   const fc = container.querySelector('[data-focus-card]')!;
   expect(fc).toBeTruthy();
-  // The whole summary, not the three-line clamp; the draft is the rightmost orbit chip, not on the card.
+  // The whole summary, not the three-line clamp; no draft marker on the card,
+  // and the Draft chip is off the row for now (Ben, 2026-11-18).
   expect(fc.textContent).toMatch(/with his hand on it/);
   expect(fc.textContent).not.toMatch(/drafted/i);
   const chipRow = container.querySelector('[data-focus-chips]')!;
-  expect(chipRow.lastElementChild!.getAttribute('data-focus-draft')).not.toBeNull();
-  expect(chipRow.lastElementChild!.textContent).toMatch(/^Draft/);
+  expect(chipRow.querySelector('[data-focus-draft]')).toBeNull();
   // The telling edits in place: click it, type, save reaches the page with the card id.
   const onEditDescription = jest.fn();
   rerender(<SandboxBoard items={items} positions={pos} onMove={() => {}} focusId="e1" onFocus={onFocus} onOpenCard={onOpenCard} allEntities={entities} edges={edges} onEditDescription={onEditDescription} />);
@@ -294,6 +331,17 @@ test('a collapsed card is title and summary only: no draft, place, sticky or dum
   const card = container.querySelector('[data-stage-item="e1"]')!;
   expect(card.textContent).not.toMatch(/not drafted|dump here|place|sticky/i);
   expect(card.querySelector('[data-dump-into]')).toBeNull();
+});
+
+test('a scene opened from the Scenes view keeps its cast around it', () => {
+  const items = stageItemsFrom({ entities, fragments, badges: [], precedes });
+  const pos = defaultLayout(items, {}, { w: 1400 });
+  const edges = { involves: [{ from: 'e1', to: 'c1' }] } as any;
+  const { container } = render(<SandboxBoard items={items} positions={pos} onMove={() => {}} scenesMode focusId="e1" onFocus={() => {}} allEntities={entities} edges={edges} />);
+  const shown = (id: string) => (container.querySelector(`[data-stage-item="${id}"]`) as HTMLElement).style.opacity !== '0';
+  // His scene's cast is drawn; a character who is not in it stays out of the view.
+  expect(shown('c1')).toBe(true);
+  expect(shown('c2')).toBe(false);
 });
 
 test('scenes: the scene cards alone in a grid in story order; a drop re-chains only the moved card', () => {
@@ -481,7 +529,7 @@ test('+ sticky on the focused card hangs a live sticky beside it; its words go o
   const pos = defaultLayout(items, {}, { w: 1400 });
   const onAdd = jest.fn();
   const { container } = render(<SandboxBoard items={items} positions={pos} onMove={() => {}} focusId="c1" onFocus={() => {}} allEntities={entities} edges={{}} onAddSticky={onAdd} onDemoteCard={() => {}} />);
-  const add = container.querySelector('[data-focus-card] [data-add-sticky]') as HTMLElement;
+  const add = container.querySelector('[data-focus-chips] [data-add-sticky]') as HTMLElement;
   expect(add).toBeTruthy();
   fireEvent.click(add);
   const live = container.querySelector('[data-focus-sticky="draft-sticky"] [data-inline-text]') as HTMLElement;
@@ -491,6 +539,65 @@ test('+ sticky on the focused card hangs a live sticky beside it; its words go o
   fireEvent.blur(live);
   expect(onAdd).toHaveBeenCalledWith('c1', 'Never says his brother\'s name.');
   expect(container.querySelector('[data-focus-sticky="draft-sticky"]')).toBeNull();
+});
+
+// ONE LAYER AT A TIME (Ben, 2026-12-02, after Otavio): clicking off what is
+// being written, or off an open menu, closes that and leaves the card open.
+test('clicking the bare board while a sticky is being written keeps the words and the card; the next click closes the card', () => {
+  const items = stageItemsFrom({ entities, fragments, badges: [], precedes });
+  const pos = defaultLayout(items, {}, { w: 1400 });
+  const onAdd = jest.fn(); const onFocus = jest.fn();
+  const { container } = render(<SandboxBoard items={items} positions={pos} onMove={() => {}} focusId="c1" onFocus={onFocus} allEntities={entities} edges={{}} onAddSticky={onAdd} />);
+  fireEvent.click(container.querySelector('[data-focus-chips] [data-add-sticky]') as HTMLElement);
+  const live = container.querySelector('[data-focus-sticky="draft-sticky"] [data-inline-text]') as HTMLElement;
+  live.focus();
+  live.textContent = 'Keeps the key on a string.';
+  const stage = container.querySelector('[data-sandbox-stage]') as HTMLElement;
+  fireEvent.pointerDown(stage);
+  expect(onAdd).toHaveBeenCalledWith('c1', 'Keeps the key on a string.');
+  expect(onFocus).not.toHaveBeenCalledWith(null);
+  expect(container.querySelector('[data-focus-card]')).not.toBeNull();
+  expect(container.querySelector('[data-focus-sticky="draft-sticky"]')).toBeNull();
+  fireEvent.pointerDown(stage);
+  expect(onFocus).toHaveBeenCalledWith(null);
+});
+
+test('clicking off an open menu closes the menu only, never the card under it', () => {
+  const items = stageItemsFrom({ entities, fragments, badges: [], precedes });
+  const pos = defaultLayout(items, {}, { w: 1400 });
+  const onFocus = jest.fn();
+  const { container } = render(<SandboxBoard items={items} positions={pos} onMove={() => {}} focusId="e1" onFocus={onFocus} allEntities={entities} edges={{ involves: [{ from: 'e1', to: 'c1' }] } as any} onAddCast={() => {}} />);
+  fireEvent.click(container.querySelector('[data-focus-chips] [data-add-cast]')!);
+  expect(document.querySelector('[data-add-cast-menu]')).not.toBeNull();
+  const layer = document.querySelector('[data-pick-backdrop]') as HTMLElement;
+  expect(layer).not.toBeNull();
+  fireEvent.pointerDown(layer);
+  fireEvent.click(layer);
+  expect(document.querySelector('[data-add-cast-menu]')).toBeNull();
+  expect(document.querySelector('[data-pick-backdrop]')).toBeNull();
+  expect(onFocus).not.toHaveBeenCalled();
+  expect(container.querySelector('[data-focus-card]')).not.toBeNull();
+});
+
+test('an arc note is given the room its words need, so none of it is cut', () => {
+  const short = arcNoteHeight('He lies to her.', 300);
+  const long = arcNoteHeight('He enters already disguised and already carrying the rope, so the introduction is of a man who decided before we met him, and the scene never lets us see the moment he chose it.', 300);
+  expect(long).toBeGreaterThan(short + 30);
+  // Narrower paper, more lines.
+  expect(arcNoteHeight('He lies to her, and then lies about the lie, and she lets him.', 180)).toBeGreaterThan(arcNoteHeight('He lies to her, and then lies about the lie, and she lets him.', 300));
+});
+
+test('a sticky turns into a subplot from its menu', () => {
+  const items = stageItemsFrom({ entities, fragments: [...fragments, frag({ id: 's9', text: 'She keeps count of what he owes.' })], badges: [], precedes });
+  const pos = { ...defaultLayout(items, {}, { w: 1400 }), s9: { x: 900, y: 600 } };
+  const onTurn = jest.fn();
+  const { container } = render(<SandboxBoard items={items} positions={pos} onMove={() => {}} allEntities={entities} onDropSticky={() => {}} onTurnInto={onTurn} />);
+  fireEvent.contextMenu(container.querySelector('[data-sticky-id="s9"]')!, { clientX: 300, clientY: 200 });
+  const item = document.querySelector('[data-sticky-menu-item="turn-subplot"]') as HTMLElement;
+  expect(item.tagName).toBe('BUTTON');
+  expect(document.querySelector('[data-sticky-menu-item="turn-sequence"]')!.textContent).toMatch(/Beat/);
+  fireEvent.click(item);
+  expect(onTurn).toHaveBeenCalledWith('s9', 'subplot');
 });
 
 // THE DUMP, READ BACK (2026-10-11): a token opens its dump in the writer's
@@ -978,7 +1085,7 @@ test('show stickies: folded into the card by default; shown, each sticky is out 
   // Out on the board, none sits on a card.
   const at = (el: Element) => { const m = /translate\((-?[\d.]+)px, (-?[\d.]+)px\)/.exec((el as HTMLElement).style.transform)!; return { x: +m[1], y: +m[2] }; };
   const cards = ['e1', 'c1'].map((id) => ({ ...pos[id], ...itemSizeOf(id) }));
-  function itemSizeOf(id: string) { return id === 'e1' ? { w: 300, h: 140 } : { w: 220, h: 112 }; }
+  function itemSizeOf(id: string) { return itemSize(items.find((i) => i.id === id)!); }
   const onCard = [...container.querySelectorAll('[data-unfold-sticky]')].filter((el) => { const p = at(el); return cards.some((c) => p.x < c.x + c.w && p.x + 150 > c.x && p.y < c.y + c.h && p.y + 96 > c.y); });
   expect(onCard).toEqual([]);
   // A click opens it to edit, in place.
@@ -1262,6 +1369,31 @@ test('the thread: hovering shows a + that asks for a scene between the two cards
   expect(plus).toBeTruthy();
   fireEvent.click(plus);
   expect(onInsertBetween).toHaveBeenCalledWith('a', 'b', expect.objectContaining({ x: expect.any(Number), y: expect.any(Number) }));
+});
+
+test('the + on the line asks Scene or Beat, and backs out on Escape or a click away', () => {
+  const ents = ['a', 'b'].map((id) => ({ id, type: 'event', working_title: `Scene ${id}`, working_name: '', state: 'parked', summary: '' } as unknown as ProjectEntity));
+  const pre = [{ from: 'a', to: 'b' }];
+  const items = stageItemsFrom({ entities: ents, fragments: [], badges: [], precedes: pre });
+  const onInsertBetween = jest.fn(); const onInsertBeatBetween = jest.fn();
+  const { container } = render(<SandboxBoard items={items} positions={{ a: { x: 0, y: 0 }, b: { x: 600, y: 0 } }} onMove={() => {}} precedes={pre} lineLinks={pre} onInsertBetween={onInsertBetween} onInsertBeatBetween={onInsertBeatBetween} />);
+  const open = () => { fireEvent.mouseOver(container.querySelector('[data-thread-hit]')!); fireEvent.click(container.querySelector('[data-thread-plus]')!); };
+  open();
+  expect(container.querySelector('[data-plus-menu]')).toBeTruthy();
+  expect(onInsertBetween).not.toHaveBeenCalled();
+  fireEvent.keyDown(window, { key: 'Escape' });
+  expect(container.querySelector('[data-plus-menu]')).toBeNull();
+  open();
+  fireEvent.pointerDown(document.body);
+  expect(container.querySelector('[data-plus-menu]')).toBeNull();
+  expect(onInsertBetween).not.toHaveBeenCalled();
+  open();
+  fireEvent.click(container.querySelector('[data-plus-pick="beat"]')!);
+  expect(onInsertBeatBetween).toHaveBeenCalledWith('a', 'b', expect.objectContaining({ x: expect.any(Number) }));
+  open();
+  fireEvent.click(container.querySelector('[data-plus-pick="scene"]')!);
+  expect(onInsertBetween).toHaveBeenCalledWith('a', 'b', expect.anything());
+  expect(container.querySelector('[data-plus-menu]')).toBeNull();
 });
 
 test('timeline: scenes on one track, a beat as a band over its scenes; a drag moves along the line', () => {

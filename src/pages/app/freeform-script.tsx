@@ -63,9 +63,9 @@ import { takeScriptPrefetch } from '../../lib/scriptPrefetch';
 import { playPageWipe } from '../../lib/pageWipe';
 import { CorkboardLoading } from '../../components/Freeform/corkboard/shell';
 import { toldOrderEvents } from '../../components/Freeform/corkboard/connectors';
-import { useTour, type TourStep } from '../../components/Tour/TourProvider';
+import { SandboxCoach, markSandboxTourSeen, type CoachStep } from '../../components/Freeform/corkboard/sandboxTour';
 import { ArcSheet, CharacterSheet, EventSheet, LocationSheet, RelationshipSheet, SequenceSheet } from '../../components/Freeform/corkboard/sheets';
-import { ThemeCtx } from '../../components/Freeform/corkboard/theme';
+import { THEME_STORE_KEY, ThemeCtx, storedTheme } from '../../components/Freeform/corkboard/theme';
 import { loadStoredGraph, saveStoredGraph } from '../../lib/localGraphStore';
 import { scriptTextToHtml, isTypedLayout } from '../../lib/screenplayParse';
 import type { ExportBlock } from '../../lib/screenplayExport';
@@ -292,6 +292,11 @@ const NOTE_TIER_COLORS: Record<string, string> = {
   dialogue: '#a78bfa',  // purple
   concept: '#d4af37',   // gold (rarely rendered; folds into the Structure pass)
 };
+// A beat the writer has not colored is the board's beat purple (Ben,
+// 2026-11-18: the outline still showed the old sequence green and name).
+const BEAT_PURPLE = '#5b21b6';
+const SHOW_AUTOMERGE = false;
+const BEAT_PURPLE_DARK = '#a78bfa';
 const PEER_BLUE = '#54bfdb'; // the peer persona color (matches the board's InternIcon glasses)
 // Light-mode ink for the same persona (tokens.PEER_BLUE_INK — keep in sync): the
 // bright blue is 2.1:1 on the cream stage; this clears 4.5:1 on white and on the cream note panel.
@@ -300,6 +305,12 @@ const PEER_BLUE_INK = '#0e7490';
 // separately (a mark / an accent), never by recoloring the whole note — that was
 // making every gap note orange and erasing tier identity.
 const noteColor = (n: { tier: string }) => (NOTE_TIER_COLORS[n.tier] ?? '#8a8a93');
+/** Blend two #rrggbb colors: t of b into a. */
+const mixHex = (a: string, b: string, t: number): string => {
+  const p = (h: string) => { const m = /^#?([0-9a-f]{6})$/i.exec(h); const n = m ? parseInt(m[1], 16) : 0x8a8a93; return [(n >> 16) & 255, (n >> 8) & 255, n & 255]; };
+  const x = p(a), y = p(b);
+  return `#${x.map((v, i) => Math.round(v + (y[i] - v) * t).toString(16).padStart(2, '0')).join('')}`;
+};
 // Latest §5 progression entry (the peer read a rewrite: moved, still open).
 // Only ever surface the LATEST line in compact surfaces; the full trajectory
 // lives on the vertex for the future Discuss thread.
@@ -496,7 +507,10 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
   const [initialContent, setInitialContent] = useState<string | null>(null);
   const [sceneCount, setSceneCount] = useState(0);
   const [characters, setCharacters] = useState<any[]>([]);
-  const [theme, setTheme] = useState<'dark' | 'light'>(embedded?.theme ?? 'dark');
+  // One light/dark choice across the board and the script (Ben, 2026-11-14):
+  // the writer's stored theme (ff-theme), and the toggle here stores it too.
+  const [theme, setTheme] = useState<'dark' | 'light'>(embedded?.theme ?? storedTheme());
+  const tone = (c: string) => (c === BEAT_PURPLE && theme === 'dark' ? BEAT_PURPLE_DARK : c);
   // Embedded in a sandbox card, the pages follow the board's mode (Ben,
   // 2026-10-08: the editor colour in sync with light or dark on the board).
   useEffect(() => { if (embedded?.theme) setTheme(embedded.theme); }, [embedded?.theme]);
@@ -636,27 +650,20 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
     try { return localStorage.getItem(`ff-peer-invite-${storyId}`) === '1'; } catch { return true; }
   });
   const [inviteGeom, setInviteGeom] = useState<{ top: number; x: number; w: number; eventId: string } | null>(null);
-  // ---- First-run tour of the SCRIPT surface (rides the same Tour engine as
-  // the corkboard wow; the wow's toolbar beat points here). Four beats:
-  // navigator, the pages, the peer Read button, Notes/Review. The Read button
-  // is hover-reveal, so its beat force-shows it on the target row.
-  const { startTour: startScriptTour, active: anyTourActive } = useTour();
+  // ---- First-run walk of the SCRIPT surface, on the board's own guide. The
+  // Read button is hover-reveal, so its step force-shows it on the target row.
+  const [scriptCoach, setScriptCoach] = useState<CoachStep[] | null>(null);
   const [tourReadSceneId, setTourReadSceneId] = useState<string | null>(null);
   const scriptTourFiredRef = useRef(false);
   useEffect(() => {
-    if (loading || scriptTourFiredRef.current || anyTourActive) return;
+    if (loading || scriptTourFiredRef.current) return;
     try { if (localStorage.getItem(SCRIPT_TOUR_KEY) === 'true') return; } catch { /* ignore */ }
     scriptTourFiredRef.current = true;
     // Let the pages mount before spotlighting them; the engine's own retry
     // (25 x 120ms) covers slower targets after that.
     const t = window.setTimeout(() => {
       try { localStorage.setItem(SCRIPT_TOUR_KEY, 'true'); } catch { /* ignore */ }
-      const body = (headline: string, text: React.ReactNode) => (
-        <div style={{ maxWidth: 280 }}>
-          <div style={{ fontWeight: 700, fontSize: 14 }}>{headline}</div>
-          <div style={{ marginTop: 6, fontSize: 13, lineHeight: 1.5 }}>{text}</div>
-        </div>
-      );
+      const q = (sel: string) => document.querySelector(sel);
       // The Read beat targets the first WRITTEN scene (its button is live);
       // falls back to the first row, where the button shows disabled with the
       // "write it first" hint. No scenes at all = skip the beat.
@@ -664,99 +671,56 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
       const readTarget =
         rows.find((sc) => { const st = statusById.get(sc.eventId); return st === 'written' || st === 'stale'; })
         ?? rows[0];
-      // Rewritten 2026-09-13 for the current surface (Ben: "update to fit the
-      // new outline"): the rail with its + Scene slots and + New scene, writing
-      // into a declared scene or carving from the tail, Read on the hover card
-      // (the sequence header pill is gone; the Peer menu reads a stretch),
-      // Auto-merge, Sync, and the Board button that carries the questions.
-      const steps: TourStep[] = [
+      // ONE GUIDE, BOTH PAGES (Ben, 2026-11-18: "the script and board tour are
+      // not connected, and in visual styles"). This walk now runs on the
+      // board's own guide (SandboxCoach): the same card, ring and dim, Next
+      // and Back, and "End the tour". It picks up where the board's walk
+      // points at Script, and its last step hands back to the board.
+      const steps: CoachStep[] = [
         {
-          id: 'script-nav',
-          selector: '[data-tour="script-nav"]',
-          placement: 'side',
-          onEnter: () => setNavOpen(true),
-          content: body(
-            'Your outline evolves with your writing.',
-            'Every scene from your board is a row here, in story order, grouped by sequence. The dots track what is written, what changed since FilmAssistant last read it, and what is still empty. An empty sequence keeps a + Scene slot. Click a row to write into that scene.',
-          ),
+          id: 'script-nav', target: () => q('[data-tour="script-nav"]'), prepare: () => { setNavOpen(true); setTourReadSceneId(null); },
+          title: 'Your outline, beside your pages',
+          body: 'Every scene from your board is a row here, in story order, grouped by beat. The dots show what is written, what changed since it was last read, and what is still empty. Click a row to write into that scene.',
         },
         {
-          id: 'script-page',
-          selector: '.ff-script-host .paginated-page-sheet',
-          placement: 'side',
-          content: body(
-            'Just write!',
-            'Write into a scene you picked from the outline and it belongs to that scene. Keep writing past the last scene and FilmAssistant carves new scenes out of your pages and places them on the board.',
-          ),
+          id: 'script-page', target: () => q('.ff-script-host .paginated-page-sheet'), prepare: () => setTourReadSceneId(null),
+          title: 'Just write',
+          body: 'Write into a scene you picked from the outline and it belongs to that scene. Keep writing past the last scene and new scenes are carved out of your pages and placed on the board.',
         },
         {
-          id: 'script-new-scene',
-          selector: '[data-tour="script-new-scene"]',
-          placement: 'side',
-          content: body(
-            'Or declare a new scene first.',
-            'A new scene creates a card and lets you place it on the board, opening it here for you to continue writing. Inside an empty sequence, + Scene does the same without the placement step.',
-          ),
+          id: 'script-new-scene', target: () => q('[data-tour="script-new-scene"]'), prepare: () => setTourReadSceneId(null),
+          title: 'Or name a new scene first',
+          body: 'A new scene makes a card, lets you place it on the board, and opens here for you to write. Inside an empty beat, + Scene does the same without the placing.',
         },
         ...(readTarget
           ? [{
-              id: 'script-read',
-              selector: `[data-tour="script-scene-${readTarget.eventId}"]`,
-              placement: 'side' as const,
-              onEnter: () => setTourReadSceneId(readTarget.eventId),
-              onExit: () => setTourReadSceneId(null),
-              content: body(
-                'The peer reads pages.',
-                <>
-                  Hover over a written scene and hit{' '}
-                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 3, color: PEER_BLUE, fontWeight: 600, verticalAlign: 'middle' }}>
-                    <InternIcon size={11} />Read
-                  </span>{' '}
-                  on its card: the peer measures your pages against what the scene is meant to do. The Peer menu up top reads a whole sequence or the whole draft.
-                </>,
-              ),
-            }]
+              id: 'script-read', target: () => q(`[data-tour="script-scene-${readTarget.eventId}"]`), prepare: () => setTourReadSceneId(readTarget.eventId),
+              title: 'The Peer reads pages',
+              body: 'Hover a written scene and choose Read on its card: the Peer measures your pages against what the scene is meant to do. The Peer menu up top reads a whole beat or the whole draft.',
+            } as CoachStep]
           : []),
         {
-          id: 'script-notes',
-          selector: '[data-tour="script-peer-seg"]',
-          onEnter: () => setTourReadSceneId(null),
-          content: body(
-            'Notes pin to your lines.',
-            'Each note sits in the margin beside the exact line it is about; hover a pin to read it. Review gathers everything into a docket you clear pass by pass, and a note clears itself when your rewrite answers it.',
-          ),
+          id: 'script-notes', target: () => q('[data-tour="script-peer-seg"]'), prepare: () => setTourReadSceneId(null),
+          title: 'Notes pin to your lines',
+          body: 'Each note sits in the margin beside the line it is about; hover a pin to read it. Review gathers them into a docket you clear pass by pass, and a note clears itself when your rewrite answers it.',
         },
         {
-          id: 'script-automerge',
-          selector: '[data-tour="script-automerge"]',
-          content: body(
-            'Auto-merge keeps the board current.',
-            'On by default: what you write applies to the board on its own, and the board lists every change on its breakdown when you go back. Turn it off and changes that need your call wait as questions instead.',
-          ),
+          id: 'script-sync', target: () => q('[data-tour="script-sync"]'),
+          title: 'Your pages reach the board on their own',
+          body: 'What you write works itself into the outline as you pause. Sync board does it at once.',
         },
         {
-          id: 'script-sync',
-          selector: '[data-tour="script-sync"]',
-          content: body(
-            'Sync whenever you want to.',
-            'Your pages work themselves into the outline as you pause. Sync board does it immediately.',
-          ),
-        },
-        {
-          id: 'script-board',
-          selector: '[data-tour="script-board"]',
-          nextLabel: "You're set →",
-          content: body(
-            'Back to the board.',
-            'When questions are left for you, the button count increases. Click it to go straight to them on your board.',
-          ),
+          id: 'script-board', target: () => q('[data-tour="script-board"]'),
+          title: 'The board and the pages are one story',
+          body: 'Board takes you back. Whatever you wrote here is on its cards when you get there.',
+          actions: [{ label: 'Start writing', primary: true, run: () => { setTourReadSceneId(null); setScriptCoach(null); } }],
         },
       ];
-      startScriptTour(steps, { lockScroll: false, onSkip: () => setTourReadSceneId(null) });
+      setScriptCoach(steps);
     }, 700);
     return () => window.clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [loading, anyTourActive, navSections, statusById]);
+  }, [loading, navSections, statusById]);
   // Pins live INSIDE the editor's scroll container (.paginated-canvas) as
   // absolute children in CONTENT coordinates, so the browser scrolls them in
   // lockstep with the pages (no JS-per-frame, no shake). Each note is a marker
@@ -973,7 +937,11 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
     const tick = async () => {
       try {
         const res = await listStagedQuestions({ projectId: storyId }, auth.token);
-        if (!cancelled) setPendingQuestions((res.questions ?? []).filter((q) => q.status === 'pending').length);
+        // Only what the board asks (2026-11-17): "same scene or new scene".
+        // The rest update the card by default on the merged board, so a row
+        // of another kind left from before is not a question to send the
+        // writer after.
+        if (!cancelled) setPendingQuestions((res.questions ?? []).filter((q) => q.status === 'pending' && (q.question_type === 'merge_suggestion' || q.question_type === 'compare')).length);
       } catch { /* keep the last count */ }
     };
     void tick();
@@ -1238,11 +1206,13 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
         // ---- Left navigator: sequences group their member scenes (one section
         // per sequence at its first occurrence in the spine, same semantics as
         // the board's grid view); loose runs are headerless sections.
-        const seqOfEvent = new Map<string, string>();
-        for (const c of entities.edges?.contains ?? []) seqOfEvent.set(c.to, c.from);
+        // Deleted beats are not sections (2026-11-14: a deleted beat lingered
+        // in the outline as an empty "+ Scene" slot).
         const seqById = new Map(
-          entities.entities.filter((e: ProjectEntity) => e.type === 'sequence').map((e: ProjectEntity) => [e.id, e]),
+          entities.entities.filter((e: ProjectEntity) => e.type === 'sequence' && !e.deleted_at && !retiredIds.has(e.id)).map((e: ProjectEntity) => [e.id, e]),
         );
+        const seqOfEvent = new Map<string, string>();
+        for (const c of entities.edges?.contains ?? []) if (seqById.has(c.from)) seqOfEvent.set(c.to, c.from);
         const sections: NavSection[] = [];
         const sectionBySeq = new Map<string, NavSection>();
         const statuses = new Map<string, SceneStatus>();
@@ -1256,8 +1226,8 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
               const seqEnt = seqById.get(sid);
               const sec: NavSection = {
                 seqId: sid,
-                title: seqEnt?.working_title ?? seqEnt?.working_name ?? 'Sequence',
-                color: ((seqEnt?.color ?? '') as string).trim() || '#22c55e',
+                title: seqEnt?.working_title ?? seqEnt?.working_name ?? 'Beat',
+                color: ((seqEnt?.color ?? '') as string).trim() || BEAT_PURPLE,
                 scenes: [row],
               };
               sectionBySeq.set(sid, sec);
@@ -1307,8 +1277,8 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
             const ent = seqById.get(id);
             const sec: NavSection = {
               seqId: id,
-              title: (ent?.working_title ?? ent?.working_name ?? 'Sequence') as string,
-              color: (((ent?.color ?? '') as string).trim() || '#22c55e'),
+              title: (ent?.working_title ?? ent?.working_name ?? 'Beat') as string,
+              color: (((ent?.color ?? '') as string).trim() || BEAT_PURPLE),
               scenes: [],
             };
             const myRank = rank.get(id) ?? Number.MAX_SAFE_INTEGER;
@@ -2504,7 +2474,7 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
     try {
       const res = await requestScreenplayNotes({ projectId: storyId, cardId: seqId, focalId: title, focalType: 'sequence' }, a.token);
       if (res.skipped) {
-        setNotesError(res.reason ?? 'This sequence has no pages to note on yet.');
+        setNotesError(res.reason ?? 'This beat has no pages to note on yet.');
       } else {
         const fresh = res.notes ?? [];
         setAllNotes((cur) => [...cur.filter((n) => !(n.mode === 'sequence' && n.seq_id === seqId)), ...fresh]);
@@ -2826,7 +2796,7 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
     let mCursor = -Infinity;
     let cCursor = -Infinity;
     for (const r of raw) {
-      const markerTop = Math.max(r.top, mCursor + 16);
+      const markerTop = Math.max(r.top, mCursor + 24);
       mCursor = markerTop;
       const cardTop = Math.max(r.top - 6, cCursor + 10);
       cCursor = cardTop + estCardHeight(byId.get(r.id));
@@ -3722,6 +3692,9 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
       style={{
         display: 'flex', flexDirection: 'column',
         height: embedded ? '100%' : '100vh', background: embedded ? 'transparent' : (theme === 'dark' ? '#0a0a0b' : '#faf6ee'),
+        // Native form controls + scrollbars follow the theme (the outline
+        // rail's bar was the light one on the dark theme).
+        colorScheme: theme === 'dark' ? 'dark' : 'light',
         ...(scoped && !embedded ? dotGrid(theme === 'dark') : null),
       }}
     >
@@ -3744,13 +3717,13 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
         // Toolbar theme tokens: the .ff-tb-* classes (injected <style> below)
         // read these, so hover/active states stay in CSS and both themes work.
         ...(theme === 'dark'
-          ? { '--tb-hair': '#26262c', '--tb-mut': '#8a8a93', '--tb-txt': '#c9c9d1', '--tb-hov': 'rgba(255,255,255,0.055)', '--tb-peer': PEER_BLUE, '--tb-peer-bg': 'rgba(84,191,219,0.13)', '--tb-peer-bg-h': 'rgba(84,191,219,0.2)',
+          ? { '--tb-ink': '#ececf0', '--tb-ink-h': '#ffffff', '--tb-on-ink': '#16161a', '--tb-hair': '#26262c', '--tb-mut': '#8a8a93', '--tb-txt': '#c9c9d1', '--tb-hov': 'rgba(255,255,255,0.055)', '--tb-peer': PEER_BLUE, '--tb-peer-bg': 'rgba(84,191,219,0.13)', '--tb-peer-bg-h': 'rgba(84,191,219,0.2)',
               '--tb-sync': '#ff8c42', '--tb-sync-bg': 'rgba(255,107,53,0.12)', '--tb-sync-bd': 'rgba(255,140,66,0.5)', '--tb-sync-bg-h': 'rgba(255,107,53,0.2)', '--tb-sync-bd-h': 'rgba(255,140,66,0.8)',
               '--tb-q-bd': 'rgba(255,140,66,0.4)', '--tb-q-bg': 'rgba(255,140,66,0.16)', '--tb-q-bg-h': 'rgba(255,140,66,0.28)' }
           // Light: --tb-mut was #8a8578 (3.7:1); the warm quiet holds 5.3:1 for the
           // 11.5px chrome text. The sync/board orange is the deeper #c2410c (4.8:1
           // on its tint) — #ff8c42 sat at 2.1:1 there. Peer text uses the ink blue.
-          : { '--tb-hair': '#e3dbcb', '--tb-mut': '#736b5e', '--tb-txt': '#4a4a45', '--tb-hov': 'rgba(0,0,0,0.045)', '--tb-peer': PEER_BLUE_INK, '--tb-peer-bg': 'rgba(15,127,159,0.10)', '--tb-peer-bg-h': 'rgba(15,127,159,0.16)',
+          : { '--tb-ink': '#1d2230', '--tb-ink-h': '#2c3244', '--tb-on-ink': '#ffffff', '--tb-hair': '#e3dbcb', '--tb-mut': '#736b5e', '--tb-txt': '#4a4a45', '--tb-hov': 'rgba(0,0,0,0.045)', '--tb-peer': PEER_BLUE_INK, '--tb-peer-bg': 'rgba(15,127,159,0.10)', '--tb-peer-bg-h': 'rgba(15,127,159,0.16)',
               '--tb-sync': '#c2410c', '--tb-sync-bg': 'rgba(217,72,15,0.10)', '--tb-sync-bd': 'rgba(194,65,12,0.45)', '--tb-sync-bg-h': 'rgba(217,72,15,0.18)', '--tb-sync-bd-h': 'rgba(194,65,12,0.8)',
               '--tb-q-bd': 'rgba(194,65,12,0.4)', '--tb-q-bg': 'rgba(194,65,12,0.12)', '--tb-q-bg-h': 'rgba(194,65,12,0.2)' }),
       } as React.CSSProperties}>
@@ -3770,11 +3743,15 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
             // Wipe LEFT back to the board (the mirror of the board's
             // wipe-right in): navigation fires while the screen is covered.
             if (embedded) { embedded.onClose(); return; }
-            playPageWipe('left', () => routerNavigate(scopeSceneId ? `/freeform/${storyId}/sandbox` : `/freeform/${storyId}`));
+            // A story on the merged board (2026-11-13) goes back to the sandbox.
+            playPageWipe('left', () => routerNavigate(scopeSceneId || (graphData as any)?.merged ? `/freeform/${storyId}/sandbox` : `/freeform/${storyId}`));
           }}
-          style={{ color: 'var(--tb-sync)', textDecoration: 'none', fontSize: 13, fontWeight: 700 }}
+          aria-label="Back to the board"
         >
-          ← Board
+          {/* The mirror of the board's Script button (Ben, 2026-11-14): an
+              ink fill, the arrow leaning left, the way the page wipes. */}
+          <svg className="ff-board-arrow" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2.4} strokeLinecap="round" strokeLinejoin="round" aria-hidden><path d="M19 12H5" /><path d="m11 6-6 6 6 6" /></svg>
+          Board
         </a>
         {/* QUESTIONS WAITING (Ben, 2026-09-11): the count is part of the Board
             button's own shape, a filled segment that grows out of the same
@@ -3867,6 +3844,11 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
           >
             {manualOnly ? 'Auto-sync off' : 'Auto-sync on'}
           </button>
+          {/* Auto-merge is off the bar (Ben, 2026-11-18): a merged board updates
+              by default now, so the switch no longer chose anything a writer
+              could see. The setting and its toggle are kept. */}
+          {SHOW_AUTOMERGE && (
+          <>
           <HoverTip
             text={justWrite
               ? 'Auto-merge is on: all changes in your script auto-apply to the board. The board lists every change when you go back.'
@@ -3884,6 +3866,8 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
             {justWrite ? 'Auto-merge on' : 'Auto-merge off'}
           </button>
           </HoverTip>
+          </>
+          )}
           <span style={{ width: 1, height: 16, background: 'var(--tb-hair)', flexShrink: 0 }} />
           {/* Peer group — ALWAYS on stage (Marko 2026-08-23: every peer
               affordance used to be hover-revealed or note-gated, so the peer
@@ -3893,7 +3877,7 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
           <div data-tour="script-peer-seg" style={{ position: 'relative', display: 'inline-flex' }}>
           <div className="ff-tb-seg" style={{ borderColor: theme === 'dark' ? 'rgba(84,191,219,0.4)' : 'rgba(15,127,159,0.4)', borderRadius: 999 }}>
             <HoverTip
-              text="Coverage across the scenes you have written: where your pages do what the card says they are meant to do, and where they come apart. Read one scene, its sequence, or the whole draft."
+              text="Coverage across the scenes you have written: where your pages do what the card says they are meant to do, and where they come apart. Read one scene, its beat, or the whole draft."
               placement="bottom-left"
               accent={PEER_BLUE}
               width={240}
@@ -3975,9 +3959,9 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
                       <button
                         onClick={() => { if (!seqPageable) return; setPeerMenuOpen(false); void readSequence(activeSec.seqId!, activeSec.title); }}
                         className="ff-peer-menu-item" style={itemStyle(seqPageable)}
-                        title={seqPageable ? undefined : 'Write a scene in this sequence first, then the peer can read it'}
+                        title={seqPageable ? undefined : 'Write a scene in this beat first, then the peer can read it'}
                       >
-                        {gl}Read this sequence<span style={scope}>{activeSec.title}</span>
+                        {gl}Read this beat<span style={scope}>{activeSec.title}</span>
                       </button>
                       );
                     })()}
@@ -4062,7 +4046,7 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
           <div data-tour="script-nav" style={{ width: navWidth, flexShrink: 0, position: 'relative', borderRight: `1px solid ${theme === 'dark' ? '#1f1f24' : '#e8e0d2'}`, background: theme === 'dark' ? '#0e0e10' : '#fbf8f1', fontFamily: 'system-ui, sans-serif' }}>
           {/* Outline handle, open state: rides the panel's right edge. */}
           <button onClick={toggleNav} title="Hide the outline panel" className="ff-nav-handle" style={{ position: 'absolute', right: -12, top: '50%', transform: 'translateY(-50%)', zIndex: 30, width: 17, height: 54, borderRadius: 9, border: `1px solid ${theme === 'dark' ? '#26262c' : '#e3dbcb'}`, background: theme === 'dark' ? '#131316' : '#fbf8f1', color: theme === 'dark' ? '#8a8a93' : '#736b5e', fontSize: 13, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer', boxShadow: theme === 'dark' ? '0 2px 10px rgba(0,0,0,0.22)' : '0 2px 10px rgba(60,40,10,0.10)' }}>‹</button>
-          <div style={{ position: 'absolute', inset: 0, overflowY: 'auto', padding: '10px 0 40px' }}>
+          <div className="ff-scroll" style={{ position: 'absolute', inset: 0, overflowY: 'auto', padding: '10px 0 40px' }}>
             {/* Mode C — the draft read: the whole story with the peer. The
                 read-through register: the few big notes, or a clean bill. */}
             {(() => {
@@ -4119,7 +4103,7 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
                   borderRadius: 7,
                   // Sequence hover: outline the whole section (header + member
                   // scenes) in the sequence's color — the container, in rail form.
-                  border: `1px solid ${sec.seqId && hoverSeqIdx === si ? sec.color : 'transparent'}`,
+                  border: `1px solid ${sec.seqId && hoverSeqIdx === si ? tone(sec.color) : 'transparent'}`,
                   transition: 'border-color 120ms',
                 }}
               >
@@ -4132,7 +4116,7 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
                     onMouseLeave={() => closeSeqCard(si)}
                     style={{ display: 'flex', alignItems: 'flex-start', gap: 7, padding: '7px 10px 3px' }}
                   >
-                    <span style={{ width: 8, height: 8, borderRadius: 2, background: sec.color, flexShrink: 0, marginTop: 2 }} />
+                    <span style={{ width: 8, height: 8, borderRadius: 2, background: tone(sec.color), flexShrink: 0, marginTop: 2 }} />
                     <span
                       style={{
                         fontSize: 10.5, fontWeight: 800, letterSpacing: 0.5, textTransform: 'uppercase',
@@ -4160,14 +4144,14 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
                       const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
                       openSceneNamer(sec.seqId!, r.top);
                     }}
-                    title="Add the first scene to this sequence"
+                    title="Add the first scene to this beat"
                     style={{
                       display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer',
                       padding: '4px 10px 4px 14px', margin: '0 6px 2px',
                       borderRadius: 6, fontSize: 12, fontWeight: 600,
-                      color: pendingScene?.seqId === sec.seqId ? sec.color : (theme === 'dark' ? '#6b6b74' : '#999'),
+                      color: pendingScene?.seqId === sec.seqId ? tone(sec.color) : (theme === 'dark' ? '#6b6b74' : '#999'),
                       background: pendingScene?.seqId === sec.seqId
-                        ? `${sec.color}14`
+                        ? `${tone(sec.color)}14`
                         : (hoverSeqIdx === si ? (theme === 'dark' ? 'rgba(255,255,255,0.03)' : 'rgba(0,0,0,0.03)') : 'transparent'),
                       transition: 'background 120ms, color 120ms',
                     }}
@@ -4391,6 +4375,15 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
             invisible in the pages (design doc §0a). */}
         <style>{`
           .ff-script-host .ProseMirror p[data-line-type="scene"]::after { content: none !important; }
+          /* Quiet scrollbars for the inner panels (outline rail, Notes /
+             Review, discuss): thin thumb, no track — same as the Sandbox's
+             .cb-scroll, which this page doesn't get (no corkboard Shell). */
+          .ff-scroll { scrollbar-width: thin; scrollbar-color: ${theme === 'dark' ? 'rgba(255,255,255,0.14)' : 'rgba(0,0,0,0.18)'} transparent; }
+          .ff-scroll::-webkit-scrollbar { width: 6px; height: 6px; }
+          .ff-scroll::-webkit-scrollbar-track { background: transparent; }
+          .ff-scroll::-webkit-scrollbar-corner { background: transparent; }
+          .ff-scroll::-webkit-scrollbar-thumb { background: ${theme === 'dark' ? 'rgba(255,255,255,0.14)' : 'rgba(0,0,0,0.18)'}; border-radius: 3px; }
+          .ff-scroll::-webkit-scrollbar-thumb:hover { background: ${theme === 'dark' ? 'rgba(255,255,255,0.26)' : 'rgba(0,0,0,0.3)'}; }
           @keyframes ffspin { to { transform: rotate(360deg); } }
           @keyframes ffreadpulse {
             0%, 100% { box-shadow: inset 0 0 0 1px rgba(84,191,219,0.35), 0 0 6px rgba(84,191,219,0.10); }
@@ -4406,12 +4399,14 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
           .ff-slot-row:hover:not(:disabled) { background: rgba(255,107,53,0.12) !important; border-color: rgba(255,107,53,0.45) !important; color: #ff8c42 !important; }
           @keyframes ffblink { 50% { opacity: 0.25; } }
           @keyframes ffqmorph { from { max-width: 0; opacity: 0; padding-left: 0; padding-right: 0; } to { max-width: 160px; opacity: 1; padding-left: 9px; padding-right: 9px; } }
-          .ff-board-wrap { display: inline-flex; align-items: stretch; height: 24px; border-radius: 999px; overflow: hidden; border: 1px solid transparent; margin-left: -10px; transition: border-color 200ms ease-out; }
-          .ff-board-wrap.has-q { border-color: var(--tb-sync-bd); }
-          .ff-board-link { display: inline-flex; align-items: center; padding: 0 10px; }
-          .ff-board-wrap.has-q .ff-board-link:hover { background: rgba(255,140,66,0.1); }
-          .ff-board-q { display: inline-flex; align-items: center; height: 100%; margin: 0; padding: 0 9px; border: none; border-left: 1px solid var(--tb-q-bd); border-radius: 0; overflow: hidden; max-width: 160px; cursor: pointer; font-family: inherit; font-size: 11.5px; font-weight: 700; color: var(--tb-sync); background: var(--tb-q-bg); animation: ffqmorph 320ms cubic-bezier(0.32,0.72,0,1) both; }
-          .ff-board-q:hover { background: var(--tb-q-bg-h); }
+          .ff-board-wrap { display: inline-flex; align-items: stretch; height: 30px; border-radius: 7px; overflow: hidden; background: var(--tb-ink); box-shadow: 0 1px 4px rgba(29,34,48,.18); transition: box-shadow 160ms ease-out; }
+          .ff-board-wrap:hover { box-shadow: 0 4px 14px rgba(29,34,48,.28); }
+          .ff-board-link { display: inline-flex; align-items: center; gap: 7px; padding: 0 13px 0 12px; color: var(--tb-on-ink); text-decoration: none; font-size: 12.5px; font-weight: 700; letter-spacing: .1px; white-space: nowrap; transition: background 120ms ease-out; }
+          .ff-board-link:hover { background: var(--tb-ink-h); }
+          .ff-board-arrow { display: block; transition: transform 160ms cubic-bezier(.2,.7,.2,1); }
+          .ff-board-link:hover .ff-board-arrow { transform: translateX(-3px); }
+          .ff-board-q { display: inline-flex; align-items: center; height: 100%; margin: 0; padding: 0 9px; border: none; border-left: 1px solid rgba(255,140,66,0.4); border-radius: 0; overflow: hidden; max-width: 160px; cursor: pointer; font-family: inherit; font-size: 11.5px; font-weight: 700; color: #ff8c42; background: rgba(255,140,66,0.16); animation: ffqmorph 320ms cubic-bezier(0.32,0.72,0,1) both; }
+          .ff-board-q:hover { background: rgba(255,140,66,0.28); }
           @keyframes ffslidein { from { opacity: 0; transform: translateX(22px); } to { opacity: 1; transform: translateX(0); } }
           @keyframes ffcardin { from { opacity: 0; transform: translateX(-8px) scale(0.98); } to { opacity: 1; transform: none; } }
           .ff-nav-handle { transition: color 160ms, border-color 160ms, background 160ms, transform 160ms; }
@@ -4549,7 +4544,7 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
             Notes / Review, Sync) is away; the pages are the one editor,
             untouched. Focus mode drops the card and shows the pages alone. */}
         {scoped && !isFullscreen && !embedded && (
-          <div style={{ flex: '1 1 0', minWidth: 24, display: 'flex', justifyContent: 'flex-end', paddingTop: 24, paddingRight: 22, overflowY: 'auto' }}>
+          <div className="ff-scroll" style={{ flex: '1 1 0', minWidth: 24, display: 'flex', justifyContent: 'flex-end', paddingTop: 24, paddingRight: 22, overflowY: 'auto' }}>
             <ScopedCast sceneId={scopeSceneId} entities={graphData?.entities ?? []} edges={graphData?.edges} dark={theme === 'dark'} />
           </div>
         )}
@@ -4566,7 +4561,7 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
             key={`${storyId ?? ''}:${reloadTick}`}
             onEditorReady={handleEditorReady}
             editorTheme={theme}
-            onThemeToggle={embedded ? undefined : () => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+            onThemeToggle={embedded ? undefined : () => setTheme((t) => { const next = t === 'dark' ? 'light' : 'dark'; try { localStorage.setItem(THEME_STORE_KEY, next); } catch { /* this session only */ } return next; })}
             isGenerating={false}
             isFullscreen={isFullscreen}
             focusMode={isFullscreen || coworkLock.readOnly}
@@ -4591,7 +4586,7 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
           />
         </div>
         {scoped && !isFullscreen && !embedded && (
-          <div style={{ flex: '1 1 0', minWidth: 24, display: 'flex', justifyContent: 'flex-start', paddingTop: 24, paddingLeft: 22, overflowY: 'auto' }}>
+          <div className="ff-scroll" style={{ flex: '1 1 0', minWidth: 24, display: 'flex', justifyContent: 'flex-start', paddingTop: 24, paddingLeft: 22, overflowY: 'auto' }}>
             <ScopedStickies sceneId={scopeSceneId} fragments={graphData?.fragments ?? []} dark={theme === 'dark'} />
           </div>
         )}
@@ -4715,10 +4710,17 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
                   >
                     {/* No title attr: the native tooltip pops right over the
                         hover card and obscures it (Ben). The card IS the info. */}
+                    {/* A note pin is a small Peer sticky (Claire via Ben,
+                        2026-11-14: the dot was easy to miss): the glasses on
+                        paper in the note's own color. */}
                     <div
+                      data-note-pin={n.tier}
                       onClick={() => jumpToNote(n)}
-                      style={{ width: 11, height: 11, borderRadius: 3, background: c, cursor: 'pointer', border: `1.5px solid ${dark ? '#0e0e10' : '#fbf8f1'}`, boxShadow: focused ? `0 0 0 3px ${c}66` : (hovered ? `0 0 0 3px ${c}55` : '0 1px 3px rgba(0,0,0,0.3)'), transform: hovered ? 'scale(1.15)' : 'none', transition: 'box-shadow 140ms, transform 140ms', animation: reviewingScenes.has(n.event_id ?? '') ? 'ffblink 1.1s ease-in-out infinite' : undefined }}
-                    />
+                      style={{ width: 22, height: 22, marginLeft: -6, marginTop: -5, borderRadius: 1, cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center',
+                        background: dark ? mixHex(c, '#16161a', 0.55) : mixHex(c, '#ffffff', 0.55), color: dark ? mixHex(c, '#ffffff', 0.35) : mixHex(c, '#000000', 0.5),
+                        boxShadow: focused ? `0 0 0 3px ${c}66` : hovered ? `0 0 0 3px ${c}55, 0 4px 10px rgba(0,0,0,.18)` : (dark ? `0 3px 8px rgba(0,0,0,.5), 0 0 0 1px ${c}55` : '0 2px 4px rgba(0,0,0,.10), 0 6px 12px rgba(120,90,40,.10)'),
+                        transform: hovered ? 'scale(1.1)' : 'none', transition: 'box-shadow 140ms, transform 140ms', animation: reviewingScenes.has(n.event_id ?? '') ? 'ffblink 1.1s ease-in-out infinite' : undefined }}
+                    ><InternIcon size={15} /></div>
                   </div>
                 );
               })}
@@ -4860,7 +4862,7 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
                       : <span style={{ width: 3, height: 22, borderRadius: 2, background: c }} />}
                   </span>
                   <span style={{ fontFamily: NOTE_FONT_MONO, fontSize: 9.5, fontWeight: 700, letterSpacing: '0.1em', color: s.faint, flexShrink: 0 }}>{scTxt}</span>
-                  {n.mode === 'sequence' && <span title="From a sequence read" style={{ fontSize: 8.5, fontWeight: 700, letterSpacing: '0.08em', color: PEER_BLUE, border: '1px solid rgba(84,191,219,0.35)', borderRadius: 4, padding: '1.5px 4px', flexShrink: 0 }}>SEQ</span>}
+                  {n.mode === 'sequence' && <span title="From a beat read" style={{ fontSize: 8.5, fontWeight: 700, letterSpacing: '0.08em', color: PEER_BLUE, border: '1px solid rgba(84,191,219,0.35)', borderRadius: 4, padding: '1.5px 4px', flexShrink: 0 }}>BEAT</span>}
                   {n.mode === 'draft' && <span title={`From the draft read${n.votes ? ` · ${n.votes} of 3 readers` : ''}`} style={{ fontSize: 8.5, fontWeight: 700, letterSpacing: '0.08em', color: PEER_BLUE, border: '1px solid rgba(84,191,219,0.35)', borderRadius: 4, padding: '1.5px 4px', flexShrink: 0 }}>DRAFT</span>}
                   <span style={{ flex: 1, minWidth: 0, fontFamily: NOTE_FONT_SERIF, fontSize: 13, lineHeight: 1.4, color: s.voice, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{n.diagnosis}</span>
                   {latestProgressNote(n) && <span title="The peer read your rewrite: this moved, but it is still open." style={{ width: 6, height: 6, borderRadius: 999, border: `1.5px solid ${PEER_BLUE}`, flexShrink: 0 }} />}
@@ -4951,7 +4953,7 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
                       <span style={{ width: 6, height: 6, borderRadius: 999, background: c, flexShrink: 0 }} />
                     </div>
                   </div>
-                  <div ref={discussScrollRef} style={{ flex: 1, overflowY: 'auto', padding: '16px 20px', display: 'flex', flexDirection: 'column', gap: 10 }}>
+                  <div ref={discussScrollRef} className="ff-scroll" style={{ flex: 1, overflowY: 'auto', padding: '16px 20px', display: 'flex', flexDirection: 'column', gap: 10 }}>
                     <div style={peerBubble}>{dn.diagnosis}</div>
                     {progressTrail.map((pTxt, i) => (
                       <div key={`pg-${i}`} style={{ alignSelf: 'flex-start', maxWidth: '85%', border: `1px solid ${s.hairSoft}`, borderLeft: `2px solid ${PEER_BLUE}55`, borderRadius: 10, padding: '7px 11px', fontFamily: NOTE_FONT_SERIF, fontSize: 12, lineHeight: 1.5, color: s.quiet }}>
@@ -5021,7 +5023,7 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
                 </div>
               )}
             </div>
-            <div style={{ flex: 1, overflowY: 'auto', padding: '20px 24px 48px' }}>
+            <div className="ff-scroll" style={{ flex: 1, overflowY: 'auto', padding: '20px 24px 48px' }}>
               {allClear ? (
                 <div style={{ textAlign: 'center', padding: '56px 20px', color: s.voice }}>
                   <div style={{ fontSize: 34, marginBottom: 14, color: '#34d399' }}>✓</div>
@@ -5109,8 +5111,8 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
                 New scene
               </span>
               {pend.fixed && (
-                <span style={{ marginLeft: 'auto', minWidth: 0, fontSize: 10.5, fontWeight: 700, color: sec?.color ?? '#22c55e', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                  {sec?.title ?? 'Sequence'}
+                <span style={{ marginLeft: 'auto', minWidth: 0, fontSize: 10.5, fontWeight: 700, color: tone(sec?.color ?? BEAT_PURPLE), overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                  {sec?.title ?? 'Beat'}
                 </span>
               )}
             </div>
@@ -5189,6 +5191,7 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
           deliberate way out (an orphaned scene should never be a stray Esc). */}
       {placingScene && (
         <div
+          className="ff-scroll"
           style={{
             position: 'fixed', inset: 0, zIndex: 1400, overflow: 'auto',
             background: theme === 'dark' ? '#0e0e10' : '#fbf8f1',
@@ -5223,6 +5226,12 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
           a sequence title in the rail should show you what the container IS,
           the same way hovering a scene shows you the scene (Ben, 2026-09-08).
           It takes the same slot beside the rail, so only one is ever up. */}
+      {/* The script's walk, on the board's guide. Ending it here ends the board's
+          too: a writer who waved one away is not shown the other. */}
+      {scriptCoach && (
+        <SandboxCoach steps={scriptCoach} dark={theme === 'dark'}
+          onSkip={() => { setTourReadSceneId(null); setScriptCoach(null); markSandboxTourSeen(); }} />
+      )}
       {seqCardIdx !== null && !proxyCard && (() => {
         const sec = navSections[seqCardIdx];
         if (!sec?.seqId) return null;
@@ -5244,14 +5253,14 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
               transition: 'top 240ms cubic-bezier(0.32,0.72,0,1)',
               borderRadius: 10, padding: '12px 14px', fontFamily: 'system-ui, sans-serif',
               background: dark ? '#141417' : '#fff',
-              border: `1px solid ${sec.color}66`,
+              border: `1px solid ${tone(sec.color)}66`,
               boxShadow: '0 12px 40px rgba(0,0,0,0.45)',
             }}
           >
             <div style={{ display: 'flex', alignItems: 'center', gap: 7, marginBottom: 6 }}>
-              <span style={{ width: 8, height: 8, borderRadius: 2, background: sec.color, flexShrink: 0 }} />
+              <span style={{ width: 8, height: 8, borderRadius: 2, background: tone(sec.color), flexShrink: 0 }} />
               <span style={{ fontSize: 10, fontWeight: 800, textTransform: 'uppercase', letterSpacing: 0.5, color: dark ? '#6b6b74' : '#999' }}>
-                Sequence
+                Beat
               </span>
               <span style={{ marginLeft: 'auto', fontSize: 10.5, fontWeight: 600, color: dark ? '#6b6b74' : '#999', fontVariantNumeric: 'tabular-nums' }}>
                 {sec.scenes.length === 0 ? 'No scenes yet' : `${sec.scenes.length} scene${sec.scenes.length === 1 ? '' : 's'}`}
@@ -5271,7 +5280,7 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
                 style={{
                   flex: 1, padding: '6px 10px', borderRadius: 7, cursor: 'pointer',
                   fontSize: 12, fontWeight: 700, fontFamily: 'system-ui, sans-serif',
-                  border: `1px solid ${sec.color}80`, background: `${sec.color}1f`, color: sec.color,
+                  border: `1px solid ${tone(sec.color)}80`, background: `${tone(sec.color)}1f`, color: tone(sec.color),
                 }}
               >
                 Open full card
@@ -5279,8 +5288,8 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
               {pageable && (
                 <HoverTip
                   text={noteCount > 0
-                    ? `${noteCount} note${noteCount === 1 ? '' : 's'} on this sequence already. Read it again for what happens BETWEEN its scenes: escalation, repetition, setups and payoffs.`
-                    : 'The peer reads every scene in this sequence together and judges what happens between them: does each beat raise the last, do two scenes do the same job, does a thread get dropped.'}
+                    ? `${noteCount} note${noteCount === 1 ? '' : 's'} on this beat already. Read it again for what happens BETWEEN its scenes: escalation, repetition, setups and payoffs.`
+                    : 'The peer reads every scene in this beat together and judges what happens between them: does each scene raise the last, do two scenes do the same job, does a thread get dropped.'}
                   placement="bottom-left"
                   accent={PEER_BLUE}
                   width={240}

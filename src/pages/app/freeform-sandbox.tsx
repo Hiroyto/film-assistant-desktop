@@ -15,17 +15,19 @@
 // (FIL-640), promote on a story sticky (FIL-652).
 
 import React, { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { useNavigate, useParams } from 'react-router-dom';
+import { useLocation, useNavigate, useParams } from 'react-router-dom';
+import { isDemoStory, storyUnknown } from '../../lib/boardRoute';
 import { fetchAuthSession } from 'aws-amplify/auth';
 import { UserContext } from '../../App';
-import { addHuddleToCard, convertCardAltitude, deleteWorldEntry, saveWorldEntry, undoAddHuddleToCard, createCard, deleteCard, restoreCard, tagEventInvolvesCharacter, type ProjectEntity, listBraindumps, saveFragment, deleteFragment, demoteCard, dismissBadge, rereadHuddle, enqueueExtractionJob, establishWorldEntry, makeSceneFromWorld, getCardLayouts, listProjectEntities, makeHuddleCard, saveStoryFact, updateCardDescription, updateCardNarrativeStatus, updateCardPosition, updateFragment, type ListProjectEntitiesResponse, type NarrativeStatus, type SandboxBadge, type StoryFactKind, undoDemoteCard, undoMakeHuddleCard, deleteStoryFact, updateWorldEntry, updateCardName, LABEL_PALETTE, createArc, updateArc, deleteArc, restoreArc, setSequenceColor, tagEventEvokes, untagEventEvokes, listArcSuggestions, acceptArcSuggestion, dismissArcSuggestion, type ArcSuggestion, tagSequenceContains, untagSequenceContains, saveLabelSet, type LabelSet, type StorySet, tagEventPrecedes, untagEventPrecedes, setCardColor, listStagedQuestions, answerStagedQuestion, type StagedQuestion, listTemplates, applyTemplate, clearTemplate, claimTemplateCard, type SandboxTemplate, setStructuralEdge, deleteStructuralEdge, sandboxPeerPass, sandboxPeerCard, answerPeerQuestion, undoPeerAnswer, type SandboxFragment } from '../../lib/freeformApi';
+import { addHuddleToCard, convertCardAltitude, deleteWorldEntry, saveWorldEntry, undoAddHuddleToCard, createCard, deleteCard, restoreCard, tagEventInvolvesCharacter, untagEventInvolvesCharacter, buildCharacterArc, setCharacterDevelopment, type ProjectEntity, listBraindumps, saveFragment, deleteFragment, demoteCard, dismissBadge, rereadHuddle, enqueueExtractionJob, establishWorldEntry, makeSceneFromWorld, getCardLayouts, listProjectEntities, makeHuddleCard, saveStoryFact, updateCardDescription, updateCardNarrativeStatus, updateCardPosition, updateFragment, type ListProjectEntitiesResponse, type NarrativeStatus, type SandboxBadge, type StoryFactKind, undoDemoteCard, undoMakeHuddleCard, deleteStoryFact, updateWorldEntry, updateCardName, LABEL_PALETTE, createArc, updateArc, deleteArc, restoreArc, setSequenceColor, tagEventEvokes, untagEventEvokes, listArcSuggestions, acceptArcSuggestion, dismissArcSuggestion, type ArcSuggestion, tagSequenceContains, untagSequenceContains, saveLabelSet, type LabelSet, type StorySet, tagEventPrecedes, untagEventPrecedes, setCardColor, mergeBoard, peerDiscuss, listStagedQuestions, answerStagedQuestion, type StagedQuestion, listTemplates, applyTemplate, clearTemplate, claimTemplateCard, type SandboxTemplate, setStructuralEdge, deleteStructuralEdge, sandboxPeerPass, sandboxPeerCard, answerPeerQuestion, undoPeerAnswer, type SandboxFragment } from '../../lib/freeformApi';
 import { AddPick, type Tie } from '../../components/Freeform/corkboard/sandboxFocus';
-import { SandboxCoach, TOUR_TEMPLATE_ID, markSandboxTourSeen, sandboxTourSeen, sandboxTourSteps } from '../../components/Freeform/corkboard/sandboxTour';
+import { SandboxCoach, TOUR_TEMPLATE_ID, importTourSteps, markSandboxTourSeen, sandboxTourSeen, sandboxTourSteps, saveTourAt, clearTourAt, resumeTourAt } from '../../components/Freeform/corkboard/sandboxTour';
+import { hasPendingImport, takeImport } from '../../lib/pendingImport';
 import { TEMPLATES_W, TemplatePreview, TemplatesPanel, templateLayout } from '../../components/Freeform/corkboard/sandboxTemplates';
 import { ArcSheet, CharacterSheet, EventSheet, LocationSheet, RelationshipSheet, SequenceSheet } from '../../components/Freeform/corkboard/sheets';
 import { Shell, CorkboardLoading } from '../../components/Freeform/corkboard/shell';
 import { MoonIcon, SunIcon, THEME_STORE_KEY, ThemeCtx, storedTheme, type ThemeMode } from '../../components/Freeform/corkboard/theme';
-import { BraindumpDock, ToolbarButton } from '../../components/Freeform/corkboard/toolbar';
+import { BraindumpDock, ToolbarButton, ViewSwitcher } from '../../components/Freeform/corkboard/toolbar';
 import { BoardEmptyState, BraindumpIcon } from '../../components/Freeform/corkboard/emptyState';
 import { worldTitleOf, type TurnKind } from '../../components/Freeform/corkboard/stickyMenu';
 import { stickyPaperKey } from '../../components/Freeform/corkboard/sandbox';
@@ -35,12 +37,23 @@ import { WorldSheet } from '../../components/Freeform/corkboard/worldSheet';
 import FreeformScript from './freeform-script';
 import { storyLayout, chainOrder, WEAVE_TOP } from '../../components/Freeform/corkboard/storyLayout';
 import { TrashButton } from '../../components/Freeform/corkboard/sandboxTrash';
-import { ColorLegend, setNameOf, DEFAULT_SET_NAME, colorCounts, colorIn, nameOf, MAIN_SET, SEQUENCES_SET, SetSwitcher, SequenceStrip, StripCard, sequencesInOrder, SUBPLOTS_SET, SubplotStrip, subplotsFrom, subplotPath, type SubplotChip } from '../../components/Freeform/corkboard/storylineLabels';
+import { PeerDiscussion } from '../../components/Freeform/corkboard/sandboxPeerDiscuss';
+import { ImportMeter, SCRIPT_ACCEPT, WINDOWED_SCRIPT_CHARS, isScriptFile, readScriptFile, resumeImportRun, type ImportRun, importWalkReady } from '../../components/Freeform/corkboard/sandboxImport';
+import { ColorLegend, setNameOf, DEFAULT_SET_NAME, colorCounts, colorIn, nameOf, MAIN_SET, SEQUENCES_SET, SetSwitcher, SequenceStrip, StripCard, sequencesInOrder, SUBPLOTS_SET, SubplotStrip, subplotsFrom, subplotPath, type SubplotChip, CHARACTERS_SET, charactersFrom, nextCharacterColor, Tip } from '../../components/Freeform/corkboard/storylineLabels';
 import { bareLine } from '../../components/Freeform/corkboard/dialogue';
+import { ShareStoryDialog } from '../../components/widgets/ShareStoryDialog';
+import { SHARE_LINKS_ENABLED } from '../../lib/shareLinks';
+// THE COWORK ON THE DEFAULT BOARD (desktop, 2026-12-01): a Final Draft or
+// Fountain file kept in step with this board (lib/fdxSync). It lived on the
+// corkboard page only, and /freeform/:id opens the Sandbox since 2026-11-14.
+import { FdxCoworkControl, startFdxCowork } from '../../components/widgets/FdxCoworkControl';
+import { useFdxSync } from '../../components/widgets/useFdxSync';
+import { getFdxSyncSnapshot, notifyFdxJobComplete, remapFdxSyncCard } from '../../lib/fdxSync';
+import { isDesktop } from '../../lib/ipcClient';
 import { playPageWipe } from '../../lib/pageWipe';
 import { acquireStorySession, type StorySessionHandle } from '../../lib/storySession';
 import { badgeHeading, progressLine, worldKindLabel } from '../../components/Freeform/corkboard/sandboxProgress';
-import { beatLine, beatSpots } from '../../components/Freeform/corkboard/sandboxBeats';
+import { beatDrift, beatLine, beatSpots } from '../../components/Freeform/corkboard/sandboxBeats';
 import { connectDiff, placeBeforeDiff } from '../../components/Freeform/corkboard/sandboxConnect';
 
 /** A beat's colour until the writer picks one (Ben, 2026-11-05). */
@@ -58,6 +71,25 @@ function linesOf(payload: { entities?: ProjectEntity[]; edges?: any }): Array<{ 
 
 /** Sandbox positions live in the shared CardLayouts table under their own
  *  prefix, beside the master's, the way the orbit sheet stores satellites. */
+// THE MERGED BOARD (Ben, 2026-11-13: the sandbox replaces the corkboard).
+// Every story opens here (Ben, 2026-11-14: "by default its still opening the
+// original corkboard"): a story opened here moves onto it once (merge-board);
+// one with cards on both boards asks first, since the sandbox-only cards are
+// put away. On a merged story every card is the board's: the
+// board shows them all, read as on the board ("parked") client-side so the
+// rest of the sandbox needs no second idea of what is here.
+function boardView(p: ListProjectEntitiesResponse): ListProjectEntitiesResponse {
+  if (!p?.merged) return p;
+  return { ...p, entities: (p.entities ?? []).map((e) => (e.deleted_at || e.state === 'parked' ? e : { ...e, state: 'parked' } as ProjectEntity)) };
+}
+/** Cards on the corkboard and cards only here (template cards aside): both
+ *  means moving over puts the sandbox-only ones away, so the writer is asked. */
+function twoBoards(p: ListProjectEntitiesResponse | null): { corkboard: number; sandbox: number } | null {
+  const live = (p?.entities ?? []).filter((e) => !e.deleted_at && String((e as any).template ?? '') !== '1' && ['event', 'character', 'arc', 'sequence'].includes(e.type));
+  const corkboard = live.filter((e) => e.state !== 'parked').length;
+  const sandbox = live.filter((e) => e.state === 'parked').length;
+  return corkboard > 0 && sandbox > 0 ? { corkboard, sandbox } : null;
+}
 const LAYOUT_PREFIX = 'sandbox#';
 /** The backend's id slug (card-create.mjs), so a card + New makes has an id
  *  the page knows before the write lands. */
@@ -67,6 +99,15 @@ export default function FreeformSandbox() {
   const { storyId } = useParams<{ storyId: string }>();
   const navigate = useNavigate();
   const { user: appUser } = useContext(UserContext);
+  // AN UNKNOWN STORY GOES BACK TO THE DASHBOARD (the corkboard's guard, here
+  // now that this is the default board): a mistyped or stale link is not an
+  // error page, and nothing is read or moved for it. A story just created is
+  // let through, since its record may not be in the list yet.
+  const justCreated = useRef(!!(useLocation().state as { justCreated?: boolean } | null)?.justCreated).current;
+  const worksRef = useRef<Record<string, unknown> | undefined>(undefined);
+  worksRef.current = appUser?.works;
+  const unknownStory = storyUnknown(storyId, appUser?.works, justCreated);
+  useEffect(() => { if (unknownStory) navigate('/dashboard', { replace: true }); }, [unknownStory, navigate]);
   const workTitle: string | undefined = storyId ? appUser?.works?.[storyId]?.title : undefined;
 
   // Light unless the writer chose dark (FIL-701); the master's toggle, the
@@ -80,6 +121,11 @@ export default function FreeformSandbox() {
     });
   }, []);
   const dark = theme === 'dark';
+  // SHARE (desktop, 2026-11-26; the corkboard's own, here now that this is the
+  // board): the header's "Share" opens the dialog that makes read-only preview
+  // links of this story (components/widgets/ShareStoryDialog). The link shows
+  // this board (components/Share/SharedSandbox).
+  const [shareOpen, setShareOpen] = useState(false);
 
   const [auth, setAuth] = useState<{ userId: string; token: string } | null>(null);
   const [data, setData] = useState<ListProjectEntitiesResponse | null>(null);
@@ -93,6 +139,9 @@ export default function FreeformSandbox() {
   const optimistic = useRef(new Map<string, ProjectEntity>());
   const afterCreate = useCallback((id: string) => pendingCreate.current.get(id) ?? Promise.resolve(), []);
   const [saved, setSaved] = useState<Record<string, Pos>>({});
+  // Where an import's people and world cards sit while it is still landing:
+  // shown, not saved; placed for good when it ends (the weave-in below).
+  const [provisional, setProvisional] = useState<Record<string, Pos>>({});
   // SAME SCENE OR NEW SCENE (Ben, 2026-10-13): a card a dump made that is
   // probably a scene already on the board is held off the board behind a
   // question, and the receipt does not close until it is answered.
@@ -103,6 +152,7 @@ export default function FreeformSandbox() {
 
   useEffect(() => {
     if (!storyId) return;
+    if (storyUnknown(storyId, worksRef.current, justCreated)) return;
     let cancelled = false;
     (async () => {
       try {
@@ -112,12 +162,24 @@ export default function FreeformSandbox() {
         if (!userId || !token) throw new Error('Not authenticated');
         if (cancelled) return;
         setAuth({ userId, token });
-        const [payload, layouts] = await Promise.all([
+        let [payload, layouts] = await Promise.all([
           listProjectEntities({ projectId: storyId }, token),
           getCardLayouts({ userId, projectId: storyId }, token).catch(() => ({ layouts: [] })),
         ]);
         if (cancelled) return;
-        setData(payload);
+        // A shared demo project is never moved (it does not reach this page
+        // by its routes; this holds if something else sends it here).
+        if (!payload.merged && !isDemoStory(storyId)) {
+          const two = twoBoards(payload);
+          if (two) setMoveAsk({ ...two, then: 'board' });
+          else {
+            // Moved over once; what has no spot here is woven in below.
+            await mergeBoard({ projectId: storyId }, token);
+            payload = await listProjectEntities({ projectId: storyId }, token);
+            if (cancelled) return;
+          }
+        }
+        setData(boardView(payload));
         const pos: Record<string, Pos> = {};
         for (const l of layouts.layouts ?? []) {
           if (l.cardId.startsWith(LAYOUT_PREFIX)) pos[l.cardId.slice(LAYOUT_PREFIX.length)] = { x: l.x, y: l.y };
@@ -189,7 +251,7 @@ export default function FreeformSandbox() {
     // itself is always drawn, purple until coloured.
     const coded = new Set((data?.entities ?? []).filter((e) => e.type === 'sequence' && /^#[0-9a-f]{6}$/.test(String((e as any).color ?? '').toLowerCase())).map((e) => e.id));
     return (data?.entities ?? []).map((e) => {
-      const z = e.type === 'event' ? saved[`size#${e.id}`] : undefined;
+      const z = e.type === 'event' || e.type === 'character' ? saved[`size#${e.id}`] : undefined;
       let out: ProjectEntity = z ? ({ ...e, card_size: { w: z.x, h: z.y } } as ProjectEntity) : e;
       const b = e.type === 'event' ? beatRes.beatOf.get(e.id) : undefined;
       if (b) out = { ...out, beat_id: b, beat_color: coded.has(b) ? (colorOf.get(b) ?? '') : '' } as ProjectEntity;
@@ -226,7 +288,7 @@ export default function FreeformSandbox() {
   // stretch before it (sandbox-beats); a drag gives it a spot like any card.
   const positions = useMemo(() => {
     const w = typeof window !== 'undefined' ? window.innerWidth - 80 : 1400;
-    const base = defaultLayout(allItems, saved, { w });
+    const base = defaultLayout(allItems, { ...provisional, ...saved }, { w });
     const unsaved = seqChips.filter((c) => !saved[c.id] && allItems.some((i) => i.id === c.id));
     if (!unsaved.length) return base;
     const placed: Record<string, { x: number; y: number; w: number; h: number }> = {};
@@ -235,7 +297,7 @@ export default function FreeformSandbox() {
     const scenes = allItems.filter((i) => i.kind === 'card' && i.entity.type === 'event').map((i) => i.id);
     const spots = beatSpots({ beats: seqChips.filter((c) => allItems.some((i) => i.id === c.id)).map((c) => ({ id: c.id, color: c.color, scenes: beatRes.scenesOf.get(c.id) ?? [] })), placed, sizeOf, scenes, precedes: data?.edges?.precedes ?? [], boardW: w });
     return { ...base, ...spots };
-  }, [allItems, saved, seqChips, data?.edges, beatRes]);
+  }, [allItems, saved, provisional, seqChips, data?.edges, beatRes]);
   // What the board looked like when a dump started: where each thing sat and
   // which spots were the writer's, so the dump lands around them (storyLayout).
   const boardNow = useRef<{ positions: Record<string, Pos>; ids: Set<string>; saved: Record<string, Pos> }>({ positions: {}, ids: new Set(), saved: {} });
@@ -285,6 +347,19 @@ export default function FreeformSandbox() {
   // hangs under the toolbar when asked for, as on the master.
   const [dockOpen, setDockOpen] = useState(false);
   const [text, setText] = useState('');
+  // THE HERO TEXT COMES IN WITH THE WRITER (2026-11-15). "Build Your Story" on
+  // the dashboard parks what they wrote under the story's key (FIL-585); the
+  // corkboard read it and the sandbox, now the default board, did not. It
+  // opens in the dump panel, theirs to send.
+  useEffect(() => {
+    if (!storyId) return;
+    const key = `ff-braindump-seed:${storyId}`;
+    let seed = '';
+    try { seed = sessionStorage.getItem(key) ?? ''; if (seed) sessionStorage.removeItem(key); } catch { /* nothing parked */ }
+    if (!seed.trim()) return;
+    setText((cur) => cur || seed);
+    setDockOpen(true);
+  }, [storyId]);
   const [phase, setPhase] = useState<'idle' | 'submitting' | 'extracting' | 'done' | 'error'>('idle');
   // A DUMP IN FLIGHT LOCKS THE BOARD'S MAKING (Ben, 2026-10-17): no template
   // and no hand-made card or sticky until it has landed. Editing what is
@@ -292,6 +367,75 @@ export default function FreeformSandbox() {
   const dumpBusy = phase === 'submitting' || phase === 'extracting' || !!waves;
   const dumpBusyRef = useRef(false);
   dumpBusyRef.current = dumpBusy;
+  // AN IMPORT IN FLIGHT LOCKS THE WHOLE BOARD (Ben, 2026-11-16: "nothing else
+  // should be editable while we're waiting"). Harder than a dump's lock: no
+  // making, no editing, no dragging, no braindump, no script. Looking stays
+  // open: the views, the theme, scrolling, and the way back to Stories.
+  const importKey = `ff-import#${storyId ?? ''}`;
+  // A run that was still reading the file when the page went away comes back
+  // stopped (resumeImportRun): it has no job to follow, and left live it
+  // would hold this lock for good.
+  const [importRun, setImportRunRaw] = useState<ImportRun | null>(() => {
+    try {
+      const r = resumeImportRun(JSON.parse(localStorage.getItem(importKey) ?? 'null'));
+      if (r?.error) localStorage.removeItem(importKey);
+      return r;
+    } catch { return null; }
+  });
+  const setImportRun = useCallback((next: ImportRun | null | ((cur: ImportRun | null) => ImportRun | null)) => {
+    setImportRunRaw((cur) => {
+      const v = typeof next === 'function' ? next(cur) : next;
+      try { if (v && !v.done && !v.error) localStorage.setItem(importKey, JSON.stringify(v)); else localStorage.removeItem(importKey); } catch { /* this session only */ }
+      return v;
+    });
+  }, [importKey]);
+  const importing = !!importRun && !importRun.done && !importRun.error;
+  // The cowork engine, as the board sees it (bound by FdxCoworkControl below).
+  const fdx = useFdxSync();
+  // THE COWORK'S AI JOB: a save that puts three or more new scenes in the file
+  // (the first sync of a script, a pasted act) builds the board like an
+  // import does, so it gets the same meter, lock and walk. A scene or two
+  // land on their own: the cowork chip says Extracting…, the board stays
+  // open. Once per job (the control calls on each new braindumpId, and
+  // again on mount with a job in flight); never over a run already going.
+  const onCoworkAiJob = useCallback((braindumpId: string, proseLength: number) => {
+    const snap = getFdxSyncSnapshot();
+    const job = snap.pending?.braindumpId === braindumpId ? snap.pending : undefined;
+    if (!job || job.count < 3) return;
+    setImportRun((r) => {
+      if (r && (r.braindumpId === braindumpId || (!r.done && !r.error))) return r;
+      const live = (dataRef.current?.entities ?? []).filter((e) => !e.deleted_at && e.state === 'parked');
+      return {
+        name: snap.fileName ?? 'the cowork file', startedAt: Date.parse(job.since) || Date.now(), braindumpId,
+        windowed: proseLength > WINDOWED_SCRIPT_CHARS, phase: 'reading',
+        before: { scenes: live.filter((e) => e.type === 'event').length, characters: live.filter((e) => e.type === 'character').length },
+      };
+    });
+  }, [setImportRun]);
+  const importingRef = useRef(false);
+  importingRef.current = importing;
+  // THE LOCK HOLDS FOR KEYS TOO. The stylesheet below stops clicks; this
+  // stops the keyboard reaching the board: focus cannot rest on anything
+  // inside the lock, and a key pressed on the page or the board never gets to
+  // the board's shortcuts (undo, arrows, Enter). Keys on the header, the
+  // toolbar and the meter are their own; scrolling keys keep their default.
+  useEffect(() => {
+    if (!importing) return undefined;
+    const inLock = (t: EventTarget | null) => t instanceof Element && !!t.closest('[data-import-lock]');
+    const letGo = () => { const a = document.activeElement as HTMLElement | null; if (a && inLock(a)) a.blur(); };
+    letGo();
+    const onFocus = (e: FocusEvent) => { if (inLock(e.target)) (e.target as HTMLElement).blur?.(); };
+    const onKey = (e: KeyboardEvent) => {
+      const t = e.target as Element | null;
+      const onPage = !t || t === document.body || t === document.documentElement;
+      if (!onPage && !inLock(t)) return;
+      e.stopImmediatePropagation();
+      if (!onPage) e.preventDefault();
+    };
+    window.addEventListener('focusin', onFocus, true);
+    window.addEventListener('keydown', onKey, true);
+    return () => { window.removeEventListener('focusin', onFocus, true); window.removeEventListener('keydown', onKey, true); };
+  }, [importing]);
   const [msg, setMsg] = useState<string | null>(null);
   const [landed, setLanded] = useState<{ dumpNo: number; ids: Set<string>; review: ReviewItem[] } | null>(null);
   // The writer's second thought (Ben, 2026-10-08): one undo for the last
@@ -316,6 +460,7 @@ export default function FreeformSandbox() {
     setUndo(null);
   }, [undoIn]);
   const runUndo = useCallback(() => {
+    if (importingRef.current) return; // nothing is written under an import
     const e = undoStack[undoStack.length - 1];
     if (!e) return;
     setUndoStack((st) => st.slice(0, -1)); setToast(null);
@@ -324,6 +469,7 @@ export default function FreeformSandbox() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [undoStack]);
   const runRedo = useCallback(() => {
+    if (importingRef.current) return;
     const e = redoStack[redoStack.length - 1];
     if (!e?.redo) return;
     setRedoStack((st) => st.slice(0, -1)); setUndoStack((st) => [...st, e]);
@@ -441,7 +587,7 @@ export default function FreeformSandbox() {
     const raw = await listProjectEntities({ projectId: storyId }, auth.token);
     const have = new Set((raw.entities ?? []).map((e) => e.id));
     const held = [...optimistic.current.values()].filter((e) => !have.has(e.id));
-    const payload = held.length ? { ...raw, entities: [...(raw.entities ?? []), ...held] } : raw;
+    const payload = boardView(held.length ? { ...raw, entities: [...(raw.entities ?? []), ...held] } : raw);
     setData(payload);
     return payload;
   }, [auth, storyId]);
@@ -618,6 +764,8 @@ export default function FreeformSandbox() {
     setSameQs((qs) => qs.filter((x) => x.cardId !== q.cardId));
     try {
       await answerStagedQuestion({ projectId: storyId, userId: auth.userId, cardId: q.cardId, answer: same ? 'merge' : 'keep' }, auth.token);
+      // The cowork's scenes follow the card into its target (no-op otherwise).
+      if (same && q.target_vid) remapFdxSyncCard(q.cardId, q.target_vid);
     } catch (e: any) {
       setNotice(`That answer did not save: ${e?.message ?? e}`);
     }
@@ -749,7 +897,7 @@ export default function FreeformSandbox() {
   // card; demote turns the card back into a sticky, its stickies with it.
   const onPlaceCard = useCallback((cardId: string) => {
     if (!storyId) return;
-    playPageWipe('left', () => navigate(`/freeform/${storyId}`, { state: { placeParked: cardId } }));
+    playPageWipe('left', () => navigate(`/freeform/${storyId}/corkboard`, { state: { placeParked: cardId } }));
   }, [navigate, storyId]);
   // Anchor section 9: a parked scene's pages, in the one script editor,
   // scoped to that scene. They stay with the card until it is placed.
@@ -1001,6 +1149,8 @@ export default function FreeformSandbox() {
     return m;
   }, [gridOrder, data?.entities]);
   const subChips = useMemo(() => subplotsFrom(data?.entities ?? [], data?.edges, (id) => sceneRank.get(id) ?? 1e9), [data?.entities, data?.edges, sceneRank]);
+  // The characters the writer follows (the Characters set, 2026-11-13).
+  const charChips = useMemo(() => charactersFrom(data?.entities ?? [], data?.edges, (id) => sceneRank.get(id) ?? 1e9, cardTitle), [data?.entities, data?.edges, sceneRank]);
   const [arcSuggestions, setArcSuggestions] = useState<ArcSuggestion[]>([]);
   const loadSuggestions = useCallback(() => {
     if (!auth || !storyId) return;
@@ -1017,6 +1167,7 @@ export default function FreeformSandbox() {
     // Sequences are beats on the board now (sandbox-beats), not a set.
     return [
       { id: SUBPLOTS_SET, dimension: 'Subplots', labels: [] },
+      { id: CHARACTERS_SET, dimension: 'Characters', labels: [] },
       ...own,
     ];
   }, [data?.labelSets, data?.labelSet]);
@@ -1027,9 +1178,10 @@ export default function FreeformSandbox() {
   const pickKey = `ff-strip-set#${storyId ?? ''}`;
   const [shownPick, setShownPickRaw] = useState<string | null>(() => { try { return localStorage.getItem(pickKey); } catch { return null; } });
   const setShownPick = useCallback((id: string | null) => { setShownPickRaw(id); try { if (id) localStorage.setItem(pickKey, id); else localStorage.removeItem(pickKey); } catch { /* this session only */ } }, [pickKey]);
-  const savedPaint = sets.some((x) => x.id === data?.paintSet) ? data!.paintSet! : MAIN_SET;
-  const shownSet = shownPick && sets.some((x) => x.id === shownPick) ? shownPick : savedPaint;
-  const paintSet = shownSet === SUBPLOTS_SET ? 'none' : shownSet;
+  // Subplots until the writer picks another set here (Ben, 2026-11-14: it
+  // kept opening on the custom labels, the corkboard's paint set).
+  const shownSet = shownPick && sets.some((x) => x.id === shownPick) ? shownPick : SUBPLOTS_SET;
+  const paintSet = shownSet === SUBPLOTS_SET || shownSet === CHARACTERS_SET ? 'none' : shownSet;
   const shown = sets.find((x) => x.id === shownSet) ?? sets[0];
   const [colorFilter, setColorFilter] = useState<Set<string>>(() => new Set());
   useEffect(() => { setColorFilter(new Set()); }, [shownSet]);
@@ -1040,8 +1192,9 @@ export default function FreeformSandbox() {
   // informative as to what those are").
   const setHint = (id: string) => (id === SEQUENCES_SET ? 'Chronological sections of your story.'
     : id === SUBPLOTS_SET ? 'Arcs that develop across your story.'
+      : id === CHARACTERS_SET ? 'The characters you follow, as dots on their scenes.'
       : 'Your own colors and names for scenes.');
-  const setChoices = useMemo(() => sets.map((x) => ({ id: x.id, name: x.dimension, hint: setHint(x.id), colors: x.id === SEQUENCES_SET ? seqChips.map((c) => c.color) : x.id === SUBPLOTS_SET ? subChips.map((c) => c.color) : [...colorCounts(parkedHere, x.id).keys()] })), [sets, parkedHere, seqChips, subChips]);
+  const setChoices = useMemo(() => sets.map((x) => ({ id: x.id, name: x.dimension, hint: setHint(x.id), colors: x.id === SEQUENCES_SET ? seqChips.map((c) => c.color) : x.id === SUBPLOTS_SET ? subChips.map((c) => c.color) : x.id === CHARACTERS_SET ? charChips.map((c) => c.color) : [...colorCounts(parkedHere, x.id).keys()] })), [sets, parkedHere, seqChips, subChips, charChips]);
   const onSetColor = useCallback((cardId: string, color: string) => {
     if (!auth || !storyId) return;
     const setId = shownSet;
@@ -1224,14 +1377,211 @@ export default function FreeformSandbox() {
   // Templates only at a plain empty state (Ben, 2026-10-17): opening the
   // braindump panel or a dump in flight puts them away until the board is
   // back to empty with the panel closed.
-  const templatesShowing = !!data && items.length === 0 && !tplClosed && templates.length > 0 && !dockOpen && !dumpBusy;
-  const showEmpty = !!data && items.length === 0 && !dockOpen && !draft && !writingId && !scenesMode && !charactersMode && !worldMode && phase !== 'submitting' && phase !== 'extracting';
+  const templatesShowing = !!data && items.length === 0 && !tplClosed && templates.length > 0 && !dockOpen && !dumpBusy && !importing;
+  const showEmpty = !!data && items.length === 0 && !importing && !dockOpen && !draft && !writingId && !scenesMode && !charactersMode && !worldMode && phase !== 'submitting' && phase !== 'extracting';
   // THE FIRST-RUN GUIDE (sandboxTour.tsx): it waits on its first step for
   // The Matrix to land, then walks the board it lays down.
   const [coachOn, setCoachOn] = useState(false);
   const [coachStep, setCoachStep] = useState<string | null>(null);
+  const [coachStartId, setCoachStartId] = useState<string | undefined>(undefined);
   const tourWaitsTemplate = useRef(false);
   const tourStarted = useRef(false);
+  // Which walk the guide is on: The Matrix on a blank board, or the writer's
+  // own board once their import ends (the new story modal's two doors).
+  const [coachKind, setCoachKind] = useState<'matrix' | 'import'>('matrix');
+  // A script picked in the new story modal is waiting for this board: The
+  // Matrix walk stays put, the import starts as soon as the board is read.
+  const [importArriving] = useState(() => hasPendingImport(storyId));
+  // ---- The script, from the sandbox (Ben, 2026-11-14) -----------------------
+  // Every story's sandbox has Script. The script reads the merged board, so a
+  // story not on it yet moves over first: at once when it only has sandbox
+  // cards, after a word when the corkboard's cards would take the board.
+  const [scriptBusy, setScriptBusy] = useState(false);
+  const [moveAsk, setMoveAsk] = useState<{ corkboard: number; sandbox: number; then: 'board' | 'script' } | null>(null);
+  const goScript = useCallback(() => playPageWipe('right', () => navigate(`/freeform/${storyId}/script`)), [navigate, storyId]);
+  const moveOverThenScript = useCallback(async () => {
+    if (!auth || !storyId) return;
+    setMoveAsk(null); setScriptBusy(true);
+    try { await mergeBoard({ projectId: storyId }, auth.token); goScript(); }
+    catch (e: any) { setNotice(`The script did not open: ${e?.message ?? e}`); }
+    finally { setScriptBusy(false); }
+  }, [auth, storyId, goScript]);
+  const moveOverHere = useCallback(async () => {
+    if (!auth || !storyId) return;
+    setMoveAsk(null); setScriptBusy(true);
+    try { await mergeBoard({ projectId: storyId }, auth.token); await refetch(); }
+    catch (e: any) { setNotice(`The story did not move over: ${e?.message ?? e}`); }
+    finally { setScriptBusy(false); }
+  }, [auth, storyId, refetch]);
+  const onOpenScript = useCallback(async () => {
+    if (scriptBusy) return;
+    if (dataRef.current?.merged) { goScript(); return; }
+    const two = twoBoards(dataRef.current);
+    if (two) { setMoveAsk({ ...two, then: 'script' }); return; }
+    await moveOverThenScript();
+  }, [scriptBusy, goScript, moveOverThenScript]);
+
+  // ---- Script import (the merged board, 2026-11-13) ------------------------
+  // The corkboard's import, here: the same backend job builds the board off
+  // the script; its cards are woven in story order as they land. A run is
+  // remembered on this browser, so a refresh picks it up again.
+  // (The run's own state sits up by the braindump's, so the lock can read it.)
+  const scriptInputRef = useRef<HTMLInputElement | null>(null);
+  const boardCounts = useMemo(() => {
+    const live = (data?.entities ?? []).filter((e) => !e.deleted_at && e.state === 'parked');
+    return { scenes: live.filter((e) => e.type === 'event').length, characters: live.filter((e) => e.type === 'character').length };
+  }, [data?.entities]);
+  const startImport = useCallback(async (file: File) => {
+    if (!auth || !storyId || importing) return;
+    setNewOpen(false); setDockOpen(false); setDraft(null); setWritingId(null);
+    const name = file.name;
+    setImportRun({ name, startedAt: Date.now(), phase: 'file' });
+    try {
+      const { prose, typed } = await readScriptFile(file, (p, total) => setImportRun((r) => (r ? { ...r, page: { p, total } } : r)));
+      // An import is the merged board's: a story still on two boards moves over first.
+      if (!dataRef.current?.merged) { await mergeBoard({ projectId: storyId }, auth.token); await refetch(); }
+      const braindumpId = `bd_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      const live = (dataRef.current?.entities ?? []).filter((e) => !e.deleted_at && e.state === 'parked');
+      await enqueueExtractionJob({ jobType: 'extract-braindump', userId: auth.userId, projectId: storyId, braindumpId, prose, sourceFormat: 'screenplay', ...(typed ? { layout: 'typed' as const } : {}), ...(process.env.REACT_APP_FREEFORM_STREAMING === 'true' ? { streaming: true } : {}) } as any, auth.token);
+      setImportRun({ name, startedAt: Date.now(), braindumpId, windowed: prose.length > WINDOWED_SCRIPT_CHARS, phase: 'reading',
+        before: { scenes: live.filter((e) => e.type === 'event').length, characters: live.filter((e) => e.type === 'character').length } });
+    } catch (e: any) {
+      setImportRun((r) => ({ ...(r ?? { name, startedAt: Date.now(), phase: 'file' }), error: e?.message ?? String(e) }));
+    }
+  }, [auth, storyId, importing, setImportRun, refetch]);
+  // Following it: the backend's phase over the socket, the board read every
+  // few seconds (cards land as they are written), done on the job's marker.
+  useEffect(() => {
+    const id = importRun?.braindumpId;
+    if (!id || importRun?.done || importRun?.error) return undefined;
+    let stop = false;
+    let timer = 0;
+    const off = sessionRef.current?.onMessage((m: any) => {
+      if (stop || typeof m?.braindumpId !== 'string' || !m.braindumpId.startsWith(id)) return;
+      if (m.type === 'braindump_progress' && typeof m.phase === 'string') setImportRun((r) => (r && !r.done ? { ...r, phase: m.phase, ...(Number(m.scenes) > 0 ? { found: Number(m.scenes) } : {}) } : r));
+    });
+    const startedAt = importRun!.startedAt;
+    const tick = async () => {
+      if (stop) return;
+      const p = await refetch().catch(() => null);
+      if (stop) return;
+      if (p?.doneDumps?.includes(id)) {
+        const live = (p.entities ?? []).filter((e) => !e.deleted_at);
+        setImportRun((r) => (r ? { ...r, phase: 'wiring', done: { scenes: Math.max(0, live.filter((e) => e.type === 'event').length - (r.before?.scenes ?? 0)), characters: Math.max(0, live.filter((e) => e.type === 'character').length - (r.before?.characters ?? 0)) } } : r));
+        return;
+      }
+      if (Date.now() - startedAt > 25 * 60 * 1000) { setImportRun((r) => (r ? { ...r, error: 'It is taking far longer than it should. The cards that landed are on the board; try the import again if any are missing.' } : r)); return; }
+      timer = window.setTimeout(tick, 6000);
+    };
+    timer = window.setTimeout(tick, 3000);
+    return () => { stop = true; window.clearTimeout(timer); if (typeof off === 'function') off(); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [importRun?.braindumpId, importRun?.done, importRun?.error]);
+  // The cowork's own job (`fdx_…`) ends on the socket: tell the engine, so it
+  // adopts what landed now (or releases the scenes after its grace) instead
+  // of sitting on Extracting… until its own poll or timeout.
+  useEffect(() => {
+    if (!fdx.active) return undefined;
+    const off = sessionRef.current?.onMessage((m: any) => {
+      if (m?.type !== 'braindump_complete' || !String(m.braindumpId ?? '').startsWith('fdx_')) return;
+      const counts = m.counts ?? {};
+      notifyFdxJobComplete(String(m.braindumpId), typeof counts.events === 'number' ? { events: counts.events } : undefined);
+    });
+    return () => { if (typeof off === 'function') off(); };
+  }, [fdx.active]);
+  // The script picked in the new story modal: start it once the board is read.
+  const arrivedImportTaken = useRef(false);
+  useEffect(() => {
+    if (arrivedImportTaken.current || !auth || !storyId || !data) return;
+    arrivedImportTaken.current = true;
+    const f = takeImport(storyId);
+    if (f) void startImport(f);
+  }, [auth, storyId, data, startImport]);
+  // Drop a script anywhere on the sandbox.
+  const [scriptOver, setScriptOver] = useState(false);
+  useEffect(() => {
+    const hasFiles = (e: DragEvent) => !!e.dataTransfer && [...(e.dataTransfer.types ?? [])].includes('Files');
+    const over = (e: DragEvent) => { if (!hasFiles(e)) return; e.preventDefault(); setScriptOver(true); };
+    const leave = (e: DragEvent) => { if (!e.relatedTarget) setScriptOver(false); };
+    const drop = (e: DragEvent) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault(); setScriptOver(false);
+      const f = e.dataTransfer?.files?.[0];
+      if (f && isScriptFile(f)) void startImport(f);
+      else if (f) setNotice('That is not a script file. Drop a PDF, Final Draft, Fade In or Fountain screenplay.');
+    };
+    window.addEventListener('dragover', over); window.addEventListener('dragleave', leave); window.addEventListener('drop', drop);
+    return () => { window.removeEventListener('dragover', over); window.removeEventListener('dragleave', leave); window.removeEventListener('drop', drop); };
+  }, [startImport]);
+
+  // THE STORED BEATS FOLLOW THE LINE (Ben, 2026-11-14: "since its between
+  // these two it should be easier"). On a merged board the script reads which
+  // beat a scene is in from the stored membership, and the board decides it by
+  // the line (the beat before it). Whenever they disagree, the stored side is
+  // written to match what the writer sees here. One pass per disagreement.
+  const driftFor = useRef('');
+  // Held while a beat is being put on the line (its first refetch has it at the end).
+  const driftHold = useRef(0);
+  useEffect(() => {
+    if (!auth || !storyId || !data?.merged || dumpBusyRef.current || pendingCreate.current.size || lineBusy.current || driftHold.current) return;
+    const beatIds = new Set(seqChips.map((c) => c.id));
+    const { tag, untag } = beatDrift(beatRes.scenesOf, beatRes.line, data.edges?.contains ?? [], beatIds);
+    if (!tag.length && !untag.length) { driftFor.current = ''; return; }
+    const key = [...tag.map((l) => `+${l.from}>${l.to}`), ...untag.map((l) => `-${l.from}>${l.to}`)].join('|');
+    if (driftFor.current === key) return;
+    driftFor.current = key;
+    (async () => {
+      for (const l of tag) await tagSequenceContains({ projectId: storyId, sequenceId: l.from, eventId: l.to }, auth.token);
+      for (const l of untag) await untagSequenceContains({ projectId: storyId, sequenceId: l.from, eventId: l.to }, auth.token);
+      await refetch();
+    })().catch(() => {});
+  }, [auth, storyId, data, seqChips, beatRes, refetch]);
+  // WEAVE IN WHAT HAS NO SPOT (the merged board, 2026-11-13): a story moved
+  // over, or a script just imported, leaves cards with no place here. Three or
+  // more are laid out in story order like a template, below whatever already
+  // has a spot (a card or two find a place the usual way).
+  const wovenFor = useRef('');
+  // ONE WEAVE PER IMPORT (Ben, 2026-11-15: "the character spacing is still a
+  // little odd"). An import lands in batches. Its scenes and beats are woven
+  // in as they come, each batch carrying the weave on from the last; its
+  // people and world cards only have somewhere to sit once every scene is
+  // down, so while it runs they are placed provisionally (shown, not saved)
+  // and laid for good when it ends, beside their introductions.
+  const weaveRun = useRef<{ top: number; woven: Set<string> } | null>(null);
+  useEffect(() => {
+    if (!data?.merged || dumpBusyRef.current) return;
+    const landed = stageItemsFrom({ entities: data.entities ?? [], fragments: data.fragments ?? [], badges: data.badges ?? [], precedes: data.edges?.precedes ?? [], world: data.world ?? [] });
+    // World cards too (an import's land last, 2026-11-14: they fell to the bottom).
+    const unsaved = landed.filter((it) => (it.kind === 'card' || it.kind === 'world') && !saved[it.id]);
+    const held = importing;
+    const castWaiting = !held && Object.keys(provisional).some((id) => !saved[id]);
+    if (!unsaved.length || (unsaved.length < 3 && !castWaiting)) return;
+    const key = `${held ? 'held' : 'laid'}|${unsaved.map((i) => i.id).sort().join('|')}`;
+    if (wovenFor.current === key) return;
+    wovenFor.current = key;
+    let bottom = -1;
+    for (const it of landed) { const p = saved[it.id]; if (p) bottom = Math.max(bottom, p.y + itemSize(it).h); }
+    if (!weaveRun.current) weaveRun.current = { top: bottom < 0 ? 24 : bottom + 90, woven: new Set() };
+    const run = weaveRun.current;
+    const ids = new Set(unsaved.map((i) => i.id));
+    const order = chainOrder(landed, linesOf(data));
+    const boardW = stageWrapRef.current?.clientWidth ? stageWrapRef.current.clientWidth - 40 : 1440;
+    // Everything already placed stays put and is laid around: nothing lands on
+    // it, and a card whose scene is among it lands beside that scene.
+    const fixed: Record<string, { x: number; y: number; w: number; h: number }> = {};
+    for (const it of landed) { const p = saved[it.id]; if (p && !ids.has(it.id)) fixed[it.id] = { ...p, ...itemSize(it) }; }
+    const laid = templateLayout(landed, order, data.edges?.involves ?? [], boardW, { only: (it) => ids.has(it.id), top: run.top, fixed, weaveFrom: run.woven });
+    const byIdNow = new Map(landed.map((it) => [it.id, it]));
+    const onLine = (id: string) => { const it = byIdNow.get(id); return !!it && it.kind === 'card' && (it.entity.type === 'event' || it.entity.type === 'sequence'); };
+    const prov: Record<string, Pos> = {};
+    for (const [cid, pos] of Object.entries(laid)) {
+      if (onLine(cid)) { onMove(cid, pos); run.woven.add(cid); }
+      else if (held) prov[cid] = pos;
+      else onMove(cid, pos);
+    }
+    setProvisional(held ? prov : {});
+    if (!held) weaveRun.current = null;
+  }, [data, saved, onMove, importing, provisional]);
   const onUseTemplate = useCallback(async (id: string) => {
     if (!auth || !storyId || dumpBusyRef.current) return;
     const t = templates.find((x) => x.id === id);
@@ -1406,12 +1756,19 @@ export default function FreeformSandbox() {
   // browser. Hiding closes its card and lifts any filter it was holding, so
   // nothing stays dimmed with no way to undim it.
   const hiddenKey = `ff-strip-hidden#${storyId ?? ''}`;
+  // A narrow window folds the unlit views to their icons so the bar keeps one row.
+  const [barNarrow, setBarNarrow] = useState<boolean>(() => typeof window !== 'undefined' && window.innerWidth < 1240);
+  useEffect(() => {
+    const on = () => setBarNarrow(window.innerWidth < 1240);
+    window.addEventListener('resize', on);
+    return () => window.removeEventListener('resize', on);
+  }, []);
   const [stripHidden, setStripHiddenRaw] = useState<boolean>(() => { try { return localStorage.getItem(hiddenKey) === '1'; } catch { return false; } });
   const setStripHidden = useCallback((v: boolean) => { setStripHiddenRaw(v); try { if (v) localStorage.setItem(hiddenKey, '1'); else localStorage.removeItem(hiddenKey); } catch { /* this session only */ } }, [hiddenKey]);
   const hideStrip = useCallback(() => { setStripOpen(null); setColorFilter(new Set()); setStripHidden(true); }, [setStripHidden]);
   // Once per browser, on an empty board with the templates out.
   useEffect(() => {
-    if (tourStarted.current || !templatesShowing || sandboxTourSeen() || !templates.some((x) => x.id === TOUR_TEMPLATE_ID)) return undefined;
+    if (tourStarted.current || importArriving || importRun || !templatesShowing || sandboxTourSeen() || !templates.some((x) => x.id === TOUR_TEMPLATE_ID)) return undefined;
     const t = window.setTimeout(() => {
       if (tourStarted.current) return;
       tourStarted.current = true;
@@ -1419,9 +1776,75 @@ export default function FreeformSandbox() {
       setCoachOn(true);
     }, 800);
     return () => window.clearTimeout(t);
-  }, [templatesShowing, templates]);
+  }, [templatesShowing, templates, importArriving, importRun]);
+  // The other walk: an import just ended and the guide has not been seen.
+  // It waits a moment for the cards to settle into the weave.
+  // The walk is built from what the import made (no beat step without beats,
+  // other words for an empty World view), and a board with no scenes on it
+  // gets no walk: there is nothing to show round.
+  // A WALK LEFT PART WAY PICKS UP WHERE IT WAS (Ben, 2026-11-18: "the board
+  // tour should finish if i go back to the board from the script view and
+  // didn't finish the first time... should pick up where i left off"). The
+  // step it was on is kept per story; back on the board, with the cards it
+  // talks about still there, it goes on from that step.
+  useEffect(() => {
+    if (!data || !storyId || tourStarted.current) return;
+    const noop = () => {};
+    const live = (data.entities ?? []).filter((e) => !e.deleted_at);
+    const has = { beats: live.some((e) => e.type === 'sequence'), world: (data.world ?? []).some((w: any) => !w.deleted_at) };
+    const at = resumeTourAt(storyId, {
+      matrix: sandboxTourSteps({ hasTemplate: () => true, useTemplate: noop, openCard: noop, closeCard: noop, openSubplot: noop, showScenes: noop, showView: noop, clearTemplate: noop, finish: noop }).map((x) => x.id),
+      import: importTourSteps({ openCard: noop, closeCard: noop, showScenes: noop, showView: noop, finish: noop }, has).map((x) => x.id),
+    });
+    if (!at) return;
+    // Nothing left to show round (the film was cleared, the scenes deleted): the walk is over.
+    if ((at.kind === 'matrix' && !hasTemplate) || !live.some((e) => e.type === 'event')) { clearTourAt(storyId); return; }
+    tourStarted.current = true;
+    setImportHas(has);
+    setCoachKind(at.kind);
+    setCoachStartId(at.id);
+    setCoachOn(true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [data, storyId]);
+  // IT DOES NOT WAIT FOR THE WHOLE JOB (Ben, 2026-11-18: "takes FOREVER...
+  // not sure what it is waiting on"). Measured on a feature script: the last
+  // scene is on the board about 135s in, and the job runs another minute
+  // after that on the line, the relationships, the character descriptions
+  // and the World cards. The walk only needs the scenes, so it starts when
+  // the backend says they are all down ('wiring'), and the rest lands while
+  // the writer is being shown round. The board itself stays locked until the
+  // job ends; the guide does its own clicking. If that message is missed, the
+  // job's end starts the walk as before. A run the writer stopped waiting on,
+  // or that failed after it was sent, starts it too, on what did land.
+  const importDone = !!importRun?.done;
+  const scenesDown = importWalkReady(importRun);
+  const [importHas, setImportHas] = useState({ beats: true, world: true });
+  useEffect(() => {
+    if (!scenesDown || tourStarted.current || sandboxTourSeen()) return undefined;
+    let off = false;
+    const begin = () => {
+      if (off || tourStarted.current) return;
+      const live = (dataRef.current?.entities ?? []).filter((e) => !e.deleted_at);
+      if (!live.some((e) => e.type === 'event')) return;
+      setImportHas({ beats: live.some((e) => e.type === 'sequence'), world: (dataRef.current?.world ?? []).some((w: any) => !w.deleted_at) });
+      tourStarted.current = true;
+      setCoachKind('import');
+      setCoachOn(true);
+    };
+    // Started early, the last batch of cards may not have been read yet: read
+    // the board once, then give the cards a moment to settle into the weave.
+    const t = window.setTimeout(() => { (importDone ? Promise.resolve() : refetch().catch(() => null)).then(() => window.setTimeout(begin, importDone ? 0 : 900)); }, importDone ? 1400 : 300);
+    return () => { off = true; window.clearTimeout(t); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [scenesDown]);
+  // World cards are the last thing an import writes: a walk that started
+  // before them is told once they are there, so its World step says so.
+  const worldLanded = (data?.world ?? []).some((w: any) => !w.deleted_at);
+  useEffect(() => {
+    if (coachOn && coachKind === 'import' && worldLanded) setImportHas((h) => (h.world ? h : { ...h, world: true }));
+  }, [coachOn, coachKind, worldLanded]);
   // What the guide's steps reach for, read at the moment they run.
-  type CoachApi = { hasTemplate: () => boolean; useTemplate: () => void; openCard: (id: string) => void; closeCard: () => void; openSubplot: (name: string) => void; showScenes: (on: boolean) => void; clearTemplate: () => void };
+  type CoachApi = { hasTemplate: () => boolean; useTemplate: () => void; openCard: (id: string) => void; closeCard: () => void; openSubplot: (name: string) => void; showScenes: (on: boolean) => void; showView: (view: 'board' | 'scenes' | 'characters' | 'world') => void; clearTemplate: () => void };
   const coachApi = useRef<CoachApi | null>(null);
   coachApi.current = {
     hasTemplate: () => hasTemplate,
@@ -1436,6 +1859,7 @@ export default function FreeformSandbox() {
       else { openAfterSwitch.current = c.id; setShownPick(SUBPLOTS_SET); }
     },
     showScenes: (on) => { onFocusChange(null); setStripOpen(null); setCharactersMode(false); setWorldMode(false); setScenesMode(on); },
+    showView: (view) => { onFocusChange(null); setWritingId(null); setStripOpen(null); setScenesMode(view === 'scenes'); setCharactersMode(view === 'characters'); setWorldMode(view === 'world'); },
     clearTemplate: () => {
       if (!auth || !storyId) return;
       clearTemplate({ projectId: storyId }, auth.token).then(() => refetch()).catch((e: any) => setNotice(`Could not clear the template: ${e?.message ?? e}`));
@@ -1445,10 +1869,17 @@ export default function FreeformSandbox() {
     const call = <K extends keyof CoachApi>(k: K) => ((...args: any[]) => (coachApi.current![k] as any)(...args)) as CoachApi[K];
     return sandboxTourSteps({
       hasTemplate: call('hasTemplate'), useTemplate: call('useTemplate'), openCard: call('openCard'), closeCard: call('closeCard'),
-      openSubplot: call('openSubplot'), showScenes: call('showScenes'), clearTemplate: call('clearTemplate'),
-      finish: () => { markSandboxTourSeen(); tourWaitsTemplate.current = false; setCoachOn(false); },
+      openSubplot: call('openSubplot'), showScenes: call('showScenes'), showView: call('showView'), clearTemplate: call('clearTemplate'),
+      finish: () => { markSandboxTourSeen(); if (storyId) clearTourAt(storyId); tourWaitsTemplate.current = false; setCoachOn(false); },
     });
   }, []);
+  const importCoachSteps = useMemo(() => {
+    const call = <K extends keyof CoachApi>(k: K) => ((...args: any[]) => (coachApi.current![k] as any)(...args)) as CoachApi[K];
+    return importTourSteps({
+      openCard: call('openCard'), closeCard: call('closeCard'), showScenes: call('showScenes'), showView: call('showView'),
+      finish: () => { markSandboxTourSeen(); if (storyId) clearTourAt(storyId); setCoachOn(false); },
+    }, importHas);
+  }, [importHas]);
   // FOCUS MODE (FIL-722; Philip's play state, Ben 2026-11-04): the board
   // alone, full screen. No toolbar, strip or dock; a click on a card puts its
   // stickies out or folds them; double-click still makes a sticky, drags and
@@ -1500,7 +1931,8 @@ export default function FreeformSandbox() {
   useEffect(() => { setStripOpen(openAfterSwitch.current); openAfterSwitch.current = null; }, [shownSet]);
   const openSeq = shownSet === SEQUENCES_SET ? seqChips.find((c) => c.id === stripOpen) : undefined;
   const openSub = shownSet === SUBPLOTS_SET ? subChips.find((c) => c.id === stripOpen) : undefined;
-  const openColor = shownSet !== SEQUENCES_SET && shownSet !== SUBPLOTS_SET && stripOpen && /^#[0-9a-f]{6}$/.test(stripOpen) ? stripOpen : null;
+  const openChar = shownSet === CHARACTERS_SET ? charChips.find((c) => c.id === stripOpen) : undefined;
+  const openColor = shownSet !== SEQUENCES_SET && shownSet !== SUBPLOTS_SET && shownSet !== CHARACTERS_SET && stripOpen && /^#[0-9a-f]{6}$/.test(stripOpen) ? stripOpen : null;
   // A scene put in a subplot joins it with no word for what it does (Ben,
   // 2026-11-07: "'touches' as default doesn't make a ton of sense"); the
   // writer sets one from the chip on its edge, or the Peer does later.
@@ -1546,22 +1978,52 @@ export default function FreeformSandbox() {
     afterCreate(sceneId).then(() => write(!isIn)).then(() => refetch()).catch(() => { refetch().catch(() => {}); });
     setUndo({ label: isIn ? 'Took the scene out' : 'Added the scene', run: async () => { edit(isIn); await write(isIn); await refetch(); }, key: `seqscene:${seqId}:${sceneId}` });
   }, [auth, storyId, afterCreate, refetch]);
+  // FOLLOW A CHARACTER (the Characters set): they take the next free colour
+  // there and their scenes wear it as a dot; Stop following takes it off.
+  const setFollow = useCallback((charId: string, color: string, label: string) => {
+    if (!auth || !storyId) return;
+    const was = String(((dataRef.current?.entities ?? []).find((e) => e.id === charId) as any)?.set_colors?.[CHARACTERS_SET] ?? '');
+    const edit = (c: string) => setData((cur) => cur ? { ...cur, entities: (cur.entities ?? []).map((e) => {
+      if (e.id !== charId) return e;
+      const m = { ...((e as any).set_colors ?? {}) };
+      if (c) m[CHARACTERS_SET] = c; else delete m[CHARACTERS_SET];
+      return { ...e, set_colors: m } as ProjectEntity;
+    }) } : cur);
+    const write = (c: string) => setCardColor({ projectId: storyId, userId: auth.userId, cardId: charId, color: c, setId: CHARACTERS_SET }, auth.token);
+    edit(color);
+    write(color).then(() => refetch()).catch((err) => { setNotice(`That did not save: ${err?.message ?? err}`); refetch().catch(() => {}); });
+    setUndo({ label, run: async () => { edit(was); await write(was); await refetch(); }, key: `follow:${charId}` });
+  }, [auth, storyId, refetch]);
+  const followCharacter = useCallback((charId: string) => {
+    setFollow(charId, nextCharacterColor(charChips), 'Following them');
+    setStripOpen(charId);
+  }, [setFollow, charChips]);
+  // A character in or out of a scene's cast, from the strip or the board.
+  const toggleCastScene = useCallback((charId: string, sceneId: string, isIn: boolean) => {
+    if (!auth || !storyId) return;
+    const edit = (add: boolean) => setData((cur) => cur ? { ...cur, edges: { ...cur.edges, involves: [...(cur.edges?.involves ?? []).filter((x) => !(x.from === sceneId && x.to === charId)), ...(add ? [{ from: sceneId, to: charId }] : [])] } } : cur);
+    const write = (add: boolean): Promise<unknown> => (add ? tagEventInvolvesCharacter({ eventId: sceneId, characterId: charId, projectId: storyId }, auth.token) : untagEventInvolvesCharacter({ eventId: sceneId, characterId: charId, projectId: storyId }, auth.token));
+    edit(!isIn);
+    afterCreate(sceneId).then(() => write(!isIn)).then(() => refetch()).catch(() => { refetch().catch(() => {}); });
+    setUndo({ label: isIn ? 'Took them out of the scene' : 'Put them in the scene', run: async () => { edit(isIn); await write(isIn); await refetch(); }, key: `cast:${charId}:${sceneId}` });
+  }, [auth, storyId, afterCreate, refetch]);
   const closeStrip = useCallback(() => setStripOpen(null), []);
   const stripPick = useMemo(() => {
     if (openSub) { const lit = new Set(openSub.scenes.map((x) => x.id)); return { lit, color: openSub.color, addLabel: `+ Add to ${openSub.name || 'this subplot'}`, outLabel: `In ${openSub.name || 'this subplot'} · click to take out`, tags: new Map(openSub.scenes.map((x) => [x.id, x.transition])), onClose: closeStrip, onToggle: (sid: string) => toggleSubScene(openSub.id, sid, lit.has(sid)) }; }
+    if (openChar) { const lit = new Set(openChar.scenes.map((x) => x.id)); return { lit, color: openChar.color, addLabel: `+ Put ${openChar.name} in it`, outLabel: `${openChar.name} is in it · click to take out`, tags: new Map(openChar.scenes.filter((x) => x.transition).map((x) => [x.id, x.transition])), onClose: closeStrip, onToggle: (sid: string) => toggleCastScene(openChar.id, sid, lit.has(sid)) }; }
     if (openSeq) { const lit = new Set(openSeq.scenes); return { lit, color: openSeq.color, onClose: closeStrip, onToggle: (sid: string) => toggleSeqScene(openSeq.id, sid, lit.has(sid)) }; }
     if (openColor) {
       const lit = new Set(parkedHere.filter((e) => e.type === 'event' && colorIn(e, shownSet) === openColor).map((e) => e.id));
       return { lit, color: openColor, onClose: closeStrip, onToggle: (sid: string) => onSetColor(sid, lit.has(sid) ? '' : openColor) };
     }
     return undefined;
-  }, [openSub, openSeq, openColor, parkedHere, shownSet, toggleSeqScene, toggleSubScene, onSetColor, closeStrip]);
+  }, [openSub, openChar, openSeq, openColor, parkedHere, shownSet, toggleSeqScene, toggleSubScene, toggleCastScene, onSetColor, closeStrip]);
   const sceneDots = useMemo(() => {
-    if (shownSet !== SUBPLOTS_SET) return undefined;
+    if (shownSet !== SUBPLOTS_SET && shownSet !== CHARACTERS_SET) return undefined;
     const m = new Map<string, string[]>();
-    for (const c of subChips) for (const x of c.scenes) m.set(x.id, [...(m.get(x.id) ?? []), c.color]);
+    for (const c of shownSet === CHARACTERS_SET ? charChips : subChips) for (const x of c.scenes) m.set(x.id, [...(m.get(x.id) ?? []), c.color]);
     return m;
-  }, [shownSet, subChips]);
+  }, [shownSet, subChips, charChips]);
   // WHERE A SCENE SITS (Ben, 2026-11-03: "make it an actual point, like
   // 3.2"): with the Sequences set shown, each scene in a sequence wears its
   // sequence's number and its own place in it, in story order.
@@ -1758,6 +2220,36 @@ export default function FreeformSandbox() {
       refetch().catch(() => {});
     }
   }, [auth, storyId, seqName, raiseToSequence, refetch, onFocusChange]);
+  // A BEAT FROM THE + ON THE LINE (Ben, 2026-11-14): made like any new beat,
+  // then put on the line right after where the + was, so it takes the scenes
+  // after it up to the next beat. It lands at the + and opens to be named.
+  const insertBeatBetween = useCallback(async (fromId: string, _toId: string | null, at: Pos) => {
+    if (!auth || !storyId || dumpBusyRef.current) return;
+    const before = beatRes.line;
+    const i = before.indexOf(fromId);
+    if (i < 0) return;
+    const nonce = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`.replace(/[^a-z0-9]/g, '').slice(0, 20);
+    const name = seqName();
+    driftHold.current += 1;
+    try {
+      const res = await createCard({ kind: 'event', projectId: storyId, userId: auth.userId, workingName: '', untitled: true, nonce, state: 'parked' }, auth.token);
+      if ('exists' in res) throw new Error('the new card did not land');
+      await updateCardName({ cardId: res.entity.id, projectId: storyId, workingName: name }, auth.token);
+      const id = await raiseToSequence(res.entity.id, name);
+      // The line move reads the board as it is now: with the beat in it.
+      const fresh = await refetch();
+      if (fresh) dataRef.current = fresh;
+      onMove(id, at);
+      onMoveInLine(id, i + 1, [...before, id]);
+      onFocusChange(id);
+      setUndo({ label: 'Added a beat', run: () => deleteCard({ cardId: id, projectId: storyId }, auth.token), redo: () => restoreCard({ cardId: id, projectId: storyId }, auth.token), key: `made:${id}` });
+    } catch (e: any) {
+      setNotice(`The beat was not made: ${e?.message ?? e}`);
+      refetch().catch(() => {});
+    } finally {
+      driftHold.current -= 1;
+    }
+  }, [auth, storyId, beatRes, seqName, raiseToSequence, refetch, onMove, onMoveInLine, onFocusChange]);
   const onToSequence = useCallback(async (cardId: string) => {
     if (!auth || !storyId) return;
     const e = (dataRef.current?.entities ?? []).find((x) => x.id === cardId);
@@ -1839,7 +2331,7 @@ export default function FreeformSandbox() {
     // A grouped sticky has no spot of its own: the card takes its group's.
     const pinnedAt = f.attachedTo ? positions[f.attachedTo] : undefined;
     const pos = positions[stickyId] ?? (f.clusterId ? positions[`group:${f.clusterId}`] : undefined) ?? (pinnedAt ? { x: pinnedAt.x + 324, y: pinnedAt.y } : undefined) ?? spotFor(cardSize(kind === 'character' ? 'character' : 'event'));
-    const word = kind === 'world' ? 'a world card' : `a ${kind}`;
+    const word = kind === 'world' ? 'a World card' : kind === 'sequence' ? 'a beat' : `a ${kind}`;
     const rest = () => setData((cur) => cur ? { ...cur, fragments: (cur.fragments ?? []).map((x) => (x.id === stickyId ? { ...x, open: false } : x)) } : cur);
     const failed = (e: any, dropId?: string) => {
       if (dropId) { optimistic.current.delete(dropId); setData((cur) => cur ? { ...cur, entities: (cur.entities ?? []).filter((x) => x.id !== dropId), fragments: (cur.fragments ?? []).map((x) => (x.id === stickyId ? f : x)) } : cur); }
@@ -1852,6 +2344,29 @@ export default function FreeformSandbox() {
       run: async () => { await updateFragment({ projectId: storyId, fragmentId: stickyId, open: true }, auth.token); await remove(); },
       key: `made:${cardId}`,
     });
+    if (kind === 'subplot') {
+      // A SUBPLOT FROM A STICKY (Ben, 2026-12-02, after Otavio). The sticky's
+      // words become the subplot's; it starts unnamed, like every card made
+      // from a sticky, and opens in the strip to be named. Undo takes the
+      // subplot away and brings the sticky back.
+      rest();
+      let arcId = '';
+      mintSubplot()
+        .then(async (arc) => {
+          arcId = arc.id;
+          await updateArc({ arcId, projectId: storyId, description: body }, auth.token);
+          await updateFragment({ projectId: storyId, fragmentId: stickyId, open: false }, auth.token);
+          await refetch();
+          if (shownSet !== SUBPLOTS_SET) openAfterSwitch.current = arcId;
+          setStripHidden(false); setShownPick(SUBPLOTS_SET); setStripOpen(arcId); setLandingSeq(arcId);
+          undoFor(arcId, () => deleteArc({ arcId, projectId: storyId }, auth.token));
+        })
+        .catch(async (e) => {
+          if (arcId) { try { await deleteArc({ arcId, projectId: storyId }, auth.token); } catch { /* the refetch shows what is left */ } }
+          failed(e);
+        });
+      return;
+    }
     if (kind === 'world') {
       rest();
       // A world strip shows its text, not its title: the text is the whole
@@ -1928,7 +2443,7 @@ export default function FreeformSandbox() {
       })
       .finally(() => { pendingCreate.current.delete(id); });
     pendingCreate.current.set(id, made.catch(() => {}));
-  }, [auth, storyId, positions, spotFor, onMove, refetch, clearAround, unnamedSequenceName, showSequence]);
+  }, [auth, storyId, positions, spotFor, onMove, refetch, clearAround, unnamedSequenceName, showSequence, mintSubplot, shownSet, setShownPick, setStripHidden]);
   // A sticky's colour, from its menu (Ben, 2026-10-31). Undo puts the old one back.
   const onStickyColor = useCallback((stickyId: string, color: string) => {
     if (!auth || !storyId) return;
@@ -1944,7 +2459,7 @@ export default function FreeformSandbox() {
       }))
       .catch((e) => { paint(before); setNotice(`The color was not saved: ${e?.message ?? e}`); });
   }, [auth, storyId]);
-  const onRequestSticky = useCallback((pos: Pos) => { if (!dumpBusyRef.current) setDraft({ kind: 'sticky', pos, at: Date.now() }); }, []);
+  const onRequestSticky = useCallback((pos: Pos) => { if (!dumpBusyRef.current && !importingRef.current) setDraft({ kind: 'sticky', pos, at: Date.now() }); }, []);
   const onDraftMove = useCallback((pos: Pos) => setDraft((d) => (d ? { ...d, pos } : d)), []);
   const onStickyResize = useCallback((id: string, size: { w: number; h: number }) => {
     const key = `size#${id}`;
@@ -2073,6 +2588,58 @@ export default function FreeformSandbox() {
       .then(() => refetch())
       .catch((err) => { setNotice(`Not added to the cast: ${err?.message ?? err}`); refetch().catch(() => {}); });
   }, [auth, storyId, afterCreate, refetch]);
+  // ---- A character's arc on its card (2026-11-13) --------------------------
+  // Their own arc (one per character, the master's primary arc) is plumbing:
+  // made silently, parked, the first time a scene gets a word for them.
+  const ownArcOf = useCallback(async (charId: string): Promise<string> => {
+    if (!auth || !storyId) throw new Error('not signed in');
+    const ents = dataRef.current?.entities ?? [];
+    const have = ents.find((e) => e.type === 'arc' && !e.deleted_at && String((e as any).character_id ?? '') === charId);
+    if (have) return have.id;
+    const who = ents.find((e) => e.id === charId);
+    const base = `${who ? cardTitle(who) : 'Their'}'s arc`;
+    for (let n = 1; n <= 20; n++) {
+      const r: any = await createArc({ projectId: storyId, userId: auth.userId, workingName: n === 1 ? base : `${base} ${n}`, kind: 'transformation', description: '', characterId: charId, board: 'sandbox' }, auth.token);
+      if (r?.entity?.id) return r.entity.id;
+      if (r?.exists && r.cardId) { const e = ents.find((x) => x.id === r.cardId); if (e && String((e as any).character_id ?? '') === charId) return r.cardId; }
+    }
+    throw new Error('no free name for their arc');
+  }, [auth, storyId]);
+  // The pill the next opened card lands on (a character opened from the strip lands on Scenes).
+  const [focusSlide, setFocusSlide] = useState<string | null>(null);
+  const charArc = useMemo(() => ({
+    onSetWord: (charId: string, sceneId: string, word: string) => {
+      if (!auth || !storyId) return;
+      (async () => {
+        const arcId = await ownArcOf(charId);
+        const edit = (w: string) => setData((cur) => cur ? { ...cur, edges: { ...cur.edges, evokes: [...(((cur.edges as any)?.evokes ?? []) as any[]).filter((x) => !(x.arc_id === arcId && x.event_id === sceneId)), ...(w ? [{ event_id: sceneId, arc_id: arcId, transition: w, state_at_event: '' }] : [])] } as any } : cur);
+        const was = String(((((dataRef.current?.edges as any)?.evokes ?? []) as any[]).find((x) => x.arc_id === arcId && x.event_id === sceneId)?.transition) ?? '');
+        const write = (w: string): Promise<unknown> => (w ? tagEventEvokes({ projectId: storyId, eventId: sceneId, arcId, transition: w }, auth.token) : untagEventEvokes({ projectId: storyId, eventId: sceneId, arcId }, auth.token));
+        edit(word);
+        await write(word);
+        await refetch();
+        setUndo({ label: word ? `Set it to ${word}` : 'Cleared what it does to them', run: async () => { edit(was); await write(was); await refetch(); }, key: `charword:${charId}:${sceneId}` });
+      })().catch((err) => { setNotice(`That did not save: ${err?.message ?? err}`); refetch().catch(() => {}); });
+    },
+    onSaveNote: (charId: string, sceneId: string, text: string) => {
+      if (!auth || !storyId) return;
+      const was = String((dataRef.current?.edges?.involves ?? []).find((x) => x.from === sceneId && x.to === charId)?.development ?? '');
+      const edit = (t: string) => setData((cur) => cur ? { ...cur, edges: { ...cur.edges, involves: (cur.edges?.involves ?? []).map((x) => (x.from === sceneId && x.to === charId ? { ...x, development: t || undefined, development_author: 'writer' } : x)) } } : cur);
+      const write = (t: string) => setCharacterDevelopment({ projectId: storyId, eventId: sceneId, characterId: charId, development: t, author: 'writer', board: 'sandbox' }, auth.token);
+      edit(text);
+      write(text).then(() => refetch()).catch((err) => { setNotice(`The note did not save: ${err?.message ?? err}`); refetch().catch(() => {}); });
+      setUndo({ label: 'Changed the note', run: async () => { edit(was); await write(was); await refetch(); }, key: `charnote:${charId}:${sceneId}` });
+    },
+    onBuild: async (charId: string, sceneIds: string[]) => {
+      if (!auth || !storyId || !sceneIds.length) return;
+      try {
+        await buildCharacterArc({ projectId: storyId, characterId: charId, orderedEventIds: sceneIds, userId: auth.userId, board: 'sandbox' }, auth.token);
+        await refetch();
+      } catch (err: any) {
+        setNotice(`The arc was not read: ${err?.message ?? err}`);
+      }
+    },
+  }), [auth, storyId, ownArcOf, refetch]);
   // ---- Ties between characters (2026-10-15) --------------------------------
   // Written in the voice of the character the writer is looking from: the
   // old wording (either direction) goes, the new one is stored from -> to.
@@ -2396,10 +2963,10 @@ export default function FreeformSandbox() {
   const [peerLive, setPeerLive] = useState<Record<string, string>>({});
   const [peerShown, setPeerShown] = useState<Set<string>>(new Set());
   const setQ = useCallback((id: string, patch: (q: SandboxFragment) => SandboxFragment) => setData((cur) => cur ? { ...cur, peerQuestions: (cur.peerQuestions ?? []).map((q) => (q.id === id ? patch(q) : q)) } : cur), []);
-  const onAnswerQuestion = useCallback(async (q: SandboxFragment, _cardId: string, answer: string) => {
+  const onAnswerQuestion = useCallback(async (q: SandboxFragment, _cardId: string, answer: string, via?: 'discussion') => {
     if (!auth || !storyId || !answer.trim()) return;
     const id = q.id;
-    setQ(id, (x) => ({ ...x, peer: x.peer ? { ...x.peer, state: 'answering', answer: answer.trim() } : x.peer }));
+    setQ(id, (x) => ({ ...x, peer: x.peer ? { ...x.peer, state: 'answering', answer: answer.trim(), ...(via ? { answerVia: via } : {}) } : x.peer }));
     setPeerShown((cur) => new Set(cur).add(id));
     setPeerLive((cur) => ({ ...cur, [id]: 'Reading your answer' }));
     let braindumpId = '';
@@ -2425,7 +2992,7 @@ export default function FreeformSandbox() {
       else if (m?.type === 'braindump_complete') setPeerLive((cur) => ({ ...cur, [id]: 'Placing it' }));
     });
     try {
-      const r = await answerPeerQuestion({ projectId: storyId, userId: auth.userId, questionId: id, text: answer.trim() }, auth.token);
+      const r = await answerPeerQuestion({ projectId: storyId, userId: auth.userId, questionId: id, text: answer.trim(), ...(via ? { via } : {}) }, auth.token);
       braindumpId = r.braindumpId;
     } catch (e: any) {
       done = true;
@@ -2438,6 +3005,32 @@ export default function FreeformSandbox() {
     // No word in two minutes: read the board anyway.
     if (!done) timer = window.setTimeout(() => { void settle(); }, 120000);
   }, [auth, storyId, refetch, setQ]);
+  // DISCUSS A PEER QUESTION (Ben, 2026-11-13): the sticky grows into a
+  // discussion over the board, saved on the question; "Add it to the card"
+  // sends the writer's own turns through the answer read.
+  const [discussing, setDiscussing] = useState<{ id: string; from: { left: number; top: number; width: number; height: number } } | null>(null);
+  const [discussPending, setDiscussPending] = useState<string | null>(null);
+  const [discussSending, setDiscussSending] = useState(false);
+  const onPeerDiscuss = useCallback((q: SandboxFragment, r: DOMRect) => setDiscussing({ id: q.id, from: { left: r.left, top: r.top, width: r.width, height: r.height } }), []);
+  const sendDiscuss = useCallback(async (text: string) => {
+    if (!auth || !storyId || !discussing) return;
+    const id = discussing.id;
+    setDiscussPending(text); setDiscussSending(true);
+    try {
+      const r = await peerDiscuss({ projectId: storyId, userId: auth.userId, questionId: id, text }, auth.token);
+      setQ(id, (x) => ({ ...x, peer: x.peer ? { ...x.peer, discussion: r.discussion } : x.peer }));
+    } catch (e: any) {
+      setNotice(`The Peer did not answer just now: ${e?.message ?? e}`);
+    } finally {
+      setDiscussPending(null); setDiscussSending(false);
+    }
+  }, [auth, storyId, discussing, setQ]);
+  const discussQ = discussing ? (data?.peerQuestions ?? []).find((x) => x.id === discussing.id) : undefined;
+  const addDiscussion = useCallback(() => {
+    if (!discussQ) return;
+    const said = (discussQ.peer?.discussion ?? []).filter((t) => t.who === 'writer').map((t) => t.text.trim()).filter(Boolean).join('\n\n');
+    if (said) void onAnswerQuestion(discussQ, discussQ.attachedTo ?? '', said.slice(0, 4000), 'discussion');
+  }, [discussQ, onAnswerQuestion]);
   // Undo an answer: everything it placed comes off the board; the answer
   // stays on the question, and its receipt says it was taken back.
   const [undoBusyId, setUndoBusyId] = useState<string | null>(null);
@@ -2549,13 +3142,26 @@ export default function FreeformSandbox() {
   useEffect(() => { if (writingId && floatRef.current) { setFloatOn(false); setBarHidden(false); } }, [writingId]);
   const toTop = () => { pendingScroll.current = 0; setFloatMotion((m) => ({ ...m, settling: Date.now() })); setFloatOn(false); setBarHidden(false); };
 
+  if (unknownStory) return null;
   if (error) return <ThemeCtx.Provider value={theme}><Shell storyId={storyId} title={workTitle} headerExtra={headerExtra}><div style={{ color: 'crimson' }}>Error: {error}</div></Shell></ThemeCtx.Provider>;
   if (!data) return <ThemeCtx.Provider value={theme}><Shell storyId={storyId} title={workTitle} headerExtra={headerExtra}><CorkboardLoading /></Shell></ThemeCtx.Provider>;
 
   return (
     <ThemeCtx.Provider value={theme}>
       <Shell storyId={storyId} title={workTitle} headerExtra={headerExtra} headerRight={
-        // Focus sits over the toolbar's right end, above Undo (Ben, 2026-11-04).
+        // Focus sits over the toolbar's right end, above Undo (Ben, 2026-11-04);
+        // the script past it, at the very end (2026-11-14).
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+        {SHARE_LINKS_ENABLED && auth && storyId && (
+          <ToolbarButton
+            label="Share"
+            tourId="toolbar-share"
+            icon={<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" xmlns="http://www.w3.org/2000/svg" style={{ display: 'block' }}><path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.5 1.5" /><path d="M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7L12 19" /></svg>}
+            onClick={() => setShareOpen(true)}
+            paper
+            title="Share a read-only preview of this story with a link"
+          />
+        )}
         <ToolbarButton
           label="Focus"
           icon={<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" xmlns="http://www.w3.org/2000/svg" style={{ display: 'block' }}><path d="M3 8V5a2 2 0 0 1 2-2h3" /><path d="M16 3h3a2 2 0 0 1 2 2v3" /><path d="M21 16v3a2 2 0 0 1-2 2h-3" /><path d="M8 21H5a2 2 0 0 1-2-2v-3" /></svg>}
@@ -2563,7 +3169,20 @@ export default function FreeformSandbox() {
           paper
           title="The board alone, full screen. Click a card to put its stickies out; double-click for a new sticky. Esc leaves."
         />
+        {/* The script, rightmost (Ben, 2026-11-14): it slides in from the
+            right, so the button says so with an arrow, and it reads as the
+            way forward: an ink fill, not a quiet outline. */}
+        <ScriptButton busy={scriptBusy} waiting={importing} dark={theme === 'dark'} onClick={() => { void onOpenScript(); }} />
+        </span>
       }>
+        {SHARE_LINKS_ENABLED && shareOpen && storyId && auth ? (
+          <ShareStoryDialog storyId={storyId} title={workTitle ?? ''} auth={auth} dark={dark} onClose={() => setShareOpen(false)} />
+        ) : null}
+        {/* The cowork window (desktop). No `strip`: the Sandbox has no Placement
+            Control docket; its same-scene questions come up in the receipt. */}
+        {isDesktop() && auth && storyId ? (
+          <FdxCoworkControl storyId={storyId} auth={auth} onSynced={() => { void refetch(); }} onAiJob={onCoworkAiJob} />
+        ) : null}
         {/* The toolbar, the master's own strip with only Braindump on it for
             now (Ben, 2026-10-08); the rest gets worked up here. The dump
             hangs under it and the field's top edge is the line under the
@@ -2592,17 +3211,17 @@ export default function FreeformSandbox() {
           >
             <span style={{ position: 'relative', display: 'inline-flex' }}>
               <ToolbarButton
-                label="New"
+                label="Add"
                 icon={<span style={{ fontSize: 15, lineHeight: 1, fontWeight: 600 }}>+</span>}
                 onClick={() => setNewOpen((v) => !v)}
-                disabled={dumpBusy}
+                disabled={dumpBusy || importing}
                 trailing={<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2.5} strokeLinecap="round" strokeLinejoin="round" xmlns="http://www.w3.org/2000/svg" style={{ display: 'block', opacity: 0.75 }}><path d="m6 9 6 6 6-6" /></svg>}
                 active={newOpen}
                 accent="#515d72"
                 prominent
-                title={dumpBusy ? 'Waiting for the braindump to land' : 'Make a scene, a character, a sticky or a line of dialogue by hand (or double-click the board for a sticky)'}
+                title={importing ? 'Waiting for the import to finish' : dumpBusy ? 'Waiting for the braindump to land' : 'Make a scene, a character, a sticky or a line of dialogue by hand (or double-click the board for a sticky)'}
               />
-              {newOpen && !dumpBusy && (
+              {newOpen && !dumpBusy && !importing && (
                 <>
                   <div aria-hidden onClick={() => setNewOpen(false)} style={{ position: 'fixed', inset: 0, zIndex: 150 }} />
                   <div role="menu" data-new-menu style={{ position: 'absolute', top: 'calc(100% + 6px)', left: 0, zIndex: 151, minWidth: 180, padding: 4, borderRadius: 9, background: dark ? '#1a1a1e' : '#fff', border: `1px solid ${dark ? '#2e2e35' : '#e6e0d2'}`, boxShadow: '0 12px 32px rgba(0,0,0,.25)', fontFamily: 'system-ui, sans-serif' }}>
@@ -2616,6 +3235,13 @@ export default function FreeformSandbox() {
                         {label}
                       </button>
                     ))}
+                    <div aria-hidden style={{ height: 1, margin: '4px 6px', background: dark ? '#2e2e35' : '#eee8dc' }} />
+                    <button type="button" role="menuitem" data-new-import onClick={() => { setNewTip(null); setNewOpen(false); scriptInputRef.current?.click(); }}
+                      style={{ display: 'flex', alignItems: 'center', gap: 9, width: '100%', textAlign: 'left', font: 'inherit', fontSize: 13, padding: '7px 10px', borderRadius: 6, border: 'none', background: 'transparent', color: dark ? '#e6e6ea' : '#1d2230', cursor: 'pointer' }}
+                      onMouseEnter={(e) => { e.currentTarget.style.background = dark ? '#26262c' : '#f6f2ea'; setNewTip({ text: 'A PDF, Final Draft, Fade In or Fountain screenplay. The board builds itself from it.', top: e.currentTarget.offsetTop }); }} onMouseLeave={(e) => { e.currentTarget.style.background = 'transparent'; setNewTip(null); }}>
+                      <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2.4} strokeLinecap="round" strokeLinejoin="round" aria-hidden style={{ flexShrink: 0 }}><path d="M12 3v12" /><path d="m7 10 5 5 5-5" /><path d="M5 21h14" /></svg>
+                      Import a script
+                    </button>
                     {newTip && (
                       <div data-new-tip role="tooltip" style={{ position: 'absolute', left: 'calc(100% + 8px)', top: newTip.top, width: 'max-content', maxWidth: 240, boxSizing: 'border-box', padding: '7px 10px', borderRadius: 8, background: dark ? '#26262c' : '#1d2230', color: dark ? '#e8e8ec' : '#fff', fontSize: 12, lineHeight: 1.45, fontWeight: 500, boxShadow: '0 8px 24px rgba(0,0,0,.28)', pointerEvents: 'none' }}>
                         {newTip.text}
@@ -2631,84 +3257,48 @@ export default function FreeformSandbox() {
               icon={phase === 'extracting' || phase === 'submitting'
                 ? <span style={{ width: 7, height: 7, borderRadius: '50%', background: '#ea580c', display: 'inline-block', animation: 'cb-pulse 1.2s ease-in-out infinite' }} />
                 : <BraindumpIcon size={15} />}
-              onClick={() => setDockOpen((v) => !v)}
+              onClick={() => { if (!importing) setDockOpen((v) => !v); }}
               active={dockOpen}
               accent="#db4b13"
               prominent
-              title="Dump an idea; it lands on this board as stickies and cards (⌘↵ to process)"
+              disabled={importing}
+              title={importing ? 'Waiting for the import to finish' : 'Dump an idea; it lands on this board as stickies and cards (⌘↵ to process)'}
             />
-            {/* The master's toolbar (Ben, 2026-10-15): the create group, a
-                rule, then the views as quiet paper buttons. */}
-            <div style={{ width: 1, height: 20, background: dark ? '#26262b' : '#eeebe5', margin: '0 4px' }} />
+            {/* IMPORT IN THE CREATE GROUP (Ben, 2026-11-15, after Marko: it hid
+                in the New menu): a way in as plain as Braindump, a tint to
+                its fill. */}
             <ToolbarButton
-              tourId="sbx-home"
-              label="Board" iconOnly
-              icon={<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" xmlns="http://www.w3.org/2000/svg" style={{ display: 'block' }}><path d="M3 10.5 12 3l9 7.5" /><path d="M5 9.5V20a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9.5" /></svg>}
-              onClick={goHome}
-              active={!scenesMode && !charactersMode && !worldMode && !focusId && !writingId}
-              paper large
-              title="Home: back to the plain board from any view or open card. Closes cards, views, filters and stickies that are out."
+              tourId="sbx-import"
+              label={importing ? 'Importing…' : 'Import script'}
+              icon={<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2.2} strokeLinecap="round" strokeLinejoin="round" aria-hidden style={{ display: 'block' }}><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z" /><path d="M14 2v6h6" /><path d="M12 18v-6" /><path d="m9 15 3-3 3 3" /></svg>}
+              onClick={() => { if (!importing) scriptInputRef.current?.click(); }}
+              disabled={importing}
+              accent="#db4b13"
+              large
+              title="Import a screenplay: PDF, Final Draft, Fade In or Fountain. The board builds itself from it."
             />
-            {/* THE SCENES VIEW'S LAYOUTS (Ben, 2026-11-05): the grid, or the
-                timeline read left to right with beats as bands. While the view
-                is open the switch rides INSIDE the Scenes pill (Ben: "have this
-                scenes button wrap the grid timeline options"), one control. */}
-            <span data-scenes-toggle style={{ display: 'inline-flex', alignItems: 'center', gap: 2, borderRadius: 8,
-              paddingRight: scenesMode ? 4 : 0, background: scenesMode ? (dark ? '#d8d8de' : '#3d3f45') : 'transparent' }}>
+            {/* THE COWORK (desktop): a Final Draft or Fountain file kept in step
+                with this board, every save a per-scene save + extraction. Once
+                it is on, Sync now and stop live in the cowork window (bottom
+                left); the button only says so. */}
+            {isDesktop() && auth && storyId && (
               <ToolbarButton
-                tourId="sbx-scenes"
-                label="Scenes"
-                icon={<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" xmlns="http://www.w3.org/2000/svg" style={{ display: 'block' }}><rect x="3" y="4" width="7" height="7" rx="1" /><rect x="14" y="4" width="7" height="7" rx="1" /><rect x="3" y="14" width="7" height="7" rx="1" /><rect x="14" y="14" width="7" height="7" rx="1" /></svg>}
-                onClick={() => { setFocusId(null); setWritingId(null); setCharactersMode(false); setWorldMode(false); setScenesMode((v) => !v); }}
-                active={scenesMode}
-                paper large
-                title="Your scenes and beats in story order. Drag a card to put it in order."
-              />
-              {scenesMode && (
-                <span role="group" aria-label="Scenes layout" data-scenes-layout style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
-                  {(['grid', 'columns', 'timeline'] as const).map((k) => {
-                    const on = scenesLayout === k;
-                    return (
-                      <button key={k} type="button" data-scenes-layout-pick={k} aria-pressed={on} onClick={() => setScenesLayout(k)}
-                        title={k === 'grid' ? 'Cards in rows, in story order.' : k === 'columns' ? 'A column per beat, its scenes stacked under it. Drag a beat to move its column.' : 'One track, left to right, beats as bands over their scenes.'}
-                        style={{ font: 'inherit', fontFamily: 'system-ui, sans-serif', fontSize: 12, fontWeight: 600, height: 26, padding: '0 10px', borderRadius: 6, cursor: 'pointer', border: 'none',
-                          background: on ? (dark ? '#16161a' : '#fff') : 'transparent',
-                          color: on ? (dark ? '#e6e6ea' : '#1d2230') : (dark ? 'rgba(22,22,26,.62)' : 'rgba(255,255,255,.7)'),
-                          transition: 'background 120ms ease-out, color 120ms ease-out' }}>
-                        {k === 'grid' ? 'Grid' : k === 'columns' ? 'Columns' : 'Timeline'}
-                      </button>
-                    );
-                  })}
-                </span>
-              )}
-            </span>
-            <ToolbarButton
-              tourId="sbx-characters"
-              label="Characters"
-              icon={<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" xmlns="http://www.w3.org/2000/svg" style={{ display: 'block' }}><circle cx="12" cy="12" r="2.5" /><circle cx="5" cy="6" r="2" /><circle cx="19" cy="6" r="2" /><circle cx="5" cy="18" r="2" /><circle cx="19" cy="18" r="2" /><path d="M7 7.2 10 10.5M17 7.2 14 10.5M7 16.8 10 13.5M17 16.8 14 13.5" /></svg>}
-              onClick={() => { setFocusId(null); setWritingId(null); setScenesMode(false); setWorldMode(false); setCharactersMode((v) => !v); }}
-              active={charactersMode}
-              paper large
-              title="The characters alone: the most connected in the middle, every tie a labelled line. Drag a character to move it, or onto another to tie them; click a label to change it, a card to open it."
-            />
-            <ToolbarButton
-              tourId="sbx-world"
-              label="World"
-              icon={<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" xmlns="http://www.w3.org/2000/svg" style={{ display: 'block' }}><circle cx="12" cy="12" r="10" /><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20" /><path d="M2 12h20" /></svg>}
-              onClick={() => { setFocusId(null); setWritingId(null); setScenesMode(false); setCharactersMode(false); setShowStickies(false); setWorldMode((v) => !v); }}
-              active={worldMode}
-              paper large
-              title="The story's world alone, a column per kind: its settings, rules, history, factions. Click one to change it or what kind it is."
-            />
-            {charactersMode && Object.keys(webSaved).length > 0 && (
-              <ToolbarButton
-                label="Re-arrange"
-                icon={<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" xmlns="http://www.w3.org/2000/svg" style={{ display: 'block' }}><path d="M3 12a9 9 0 0 1 15.5-6.2L21 8" /><path d="M21 3v5h-5" /><path d="M21 12a9 9 0 0 1-15.5 6.2L3 16" /><path d="M3 21v-5h5" /></svg>}
-                onClick={onRearrangeWeb}
-                paper large
-                title="Put the characters back in the automatic layout: the most connected in the middle, the rest in a ring."
+                tourId="sbx-cowork"
+                label={fdx.active ? 'Cowork · on' : 'Cowork'}
+                icon={<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2.2} strokeLinecap="round" strokeLinejoin="round" aria-hidden style={{ display: 'block' }}><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8" /><path d="M21 3v5h-5" /><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16" /><path d="M8 16H3v5" /></svg>}
+                onClick={() => { if (!importing && !fdx.active) void startFdxCowork(); }}
+                disabled={importing || fdx.active}
+                active={fdx.active}
+                accent="#db4b13"
+                large
+                title={fdx.active
+                  ? `Coworking with ${fdx.fileName ?? 'a screenplay file'}. Sync now and stop live in the cowork window, bottom left.`
+                  : 'Cowork with a Final Draft (.fdx) or Fountain (.fountain) file: every save becomes a per-scene save + extraction on this board, like the script editor\'s auto-sync'}
               />
             )}
+            {/* WRITES LEFT, VIEWS IN THE MIDDLE (Ben, 2026-11-18, after Otavio):
+                New, Braindump and Import change the story. The views are one
+                switch, apart, with one position lit. */}
             {hasTemplate && (
               <ToolbarButton
                 label={clearArmed ? 'Sure? Clear it' : 'Clear template'}
@@ -2725,6 +3315,45 @@ export default function FreeformSandbox() {
                 <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>into {focal.title}</span>
                 <button type="button" onClick={() => setFocal(null)} title="Dump onto the board instead" style={{ background: 'transparent', border: 'none', color: 'inherit', cursor: 'pointer', padding: 0, fontSize: 12, lineHeight: 1 }}>×</button>
               </span>
+            )}
+            <span style={{ flex: 1 }} />
+            <ViewSwitcher compact={barNarrow} views={[
+              { id: 'board', label: 'Board', tourId: 'sbx-home', icon: <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" xmlns="http://www.w3.org/2000/svg" style={{ display: 'block' }}><path d="M3 10.5 12 3l9 7.5" /><path d="M5 9.5V20a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9.5" /></svg>, onClick: goHome, active: !scenesMode && !charactersMode && !worldMode,
+                title: "Home: back to the plain board from any view or open card. Closes cards, views, filters and stickies that are out." },
+              { id: 'scenes', label: 'Scenes', tourId: 'sbx-scenes', attrs: { 'data-scenes-toggle': '' }, icon: <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" xmlns="http://www.w3.org/2000/svg" style={{ display: 'block' }}><rect x="3" y="4" width="7" height="7" rx="1" /><rect x="14" y="4" width="7" height="7" rx="1" /><rect x="3" y="14" width="7" height="7" rx="1" /><rect x="14" y="14" width="7" height="7" rx="1" /></svg>, onClick: () => { setFocusId(null); setWritingId(null); setCharactersMode(false); setWorldMode(false); setScenesMode((v) => !v); }, active: scenesMode,
+                // THE SCENES VIEW'S LAYOUTS (Ben, 2026-11-05; 2026-11-18: they come
+                // out of the Scenes segment and the pill grows to fit).
+                extra: (
+                  <span role="group" aria-label="Scenes layout" data-scenes-layout style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
+                {(['grid', 'columns', 'timeline'] as const).map((k) => {
+                  const on = scenesLayout === k;
+                  return (
+                    <button key={k} type="button" data-scenes-layout-pick={k} aria-pressed={on} onClick={() => setScenesLayout(k)}
+                      title={k === 'grid' ? 'Cards in rows, in story order.' : k === 'columns' ? 'A column per beat, its scenes stacked under it. Drag a beat to move its column.' : 'One track, left to right, beats as bands over their scenes.'}
+                      style={{ font: 'inherit', fontFamily: 'system-ui, sans-serif', fontSize: 12, fontWeight: 600, height: 22, padding: '0 10px', borderRadius: 6, cursor: 'pointer', border: 'none',
+                        background: on ? (dark ? '#16161a' : '#fff') : 'transparent',
+                        color: on ? (dark ? '#e6e6ea' : '#1d2230') : (dark ? 'rgba(22,22,26,.62)' : 'rgba(255,255,255,.7)'),
+                        transition: 'background 120ms ease-out, color 120ms ease-out' }}>
+                      {k === 'grid' ? 'Grid' : k === 'columns' ? 'Columns' : 'Timeline'}
+                    </button>
+                  );
+                })}
+              </span>
+                ),
+                title: "Your scenes and beats in story order. Drag a card to put it in order." },
+              { id: 'characters', label: 'Characters', tourId: 'sbx-characters', icon: <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" xmlns="http://www.w3.org/2000/svg" style={{ display: 'block' }}><circle cx="12" cy="12" r="2.5" /><circle cx="5" cy="6" r="2" /><circle cx="19" cy="6" r="2" /><circle cx="5" cy="18" r="2" /><circle cx="19" cy="18" r="2" /><path d="M7 7.2 10 10.5M17 7.2 14 10.5M7 16.8 10 13.5M17 16.8 14 13.5" /></svg>, onClick: () => { setFocusId(null); setWritingId(null); setScenesMode(false); setWorldMode(false); setCharactersMode((v) => !v); }, active: charactersMode,
+                title: "The characters alone: the most connected in the middle, every tie a labelled line. Drag a character to move it, or onto another to tie them; click a label to change it, a card to open it." },
+              { id: 'world', label: 'World', tourId: 'sbx-world', icon: <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" xmlns="http://www.w3.org/2000/svg" style={{ display: 'block' }}><circle cx="12" cy="12" r="10" /><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20" /><path d="M2 12h20" /></svg>, onClick: () => { setFocusId(null); setWritingId(null); setScenesMode(false); setCharactersMode(false); setShowStickies(false); setWorldMode((v) => !v); }, active: worldMode,
+                title: "The story's world alone, a column per kind: its settings, rules, history, factions. Click one to change it or what kind it is." },
+            ]} />
+            {charactersMode && Object.keys(webSaved).length > 0 && (
+              <ToolbarButton
+                label="Re-arrange"
+                icon={<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" xmlns="http://www.w3.org/2000/svg" style={{ display: 'block' }}><path d="M3 12a9 9 0 0 1 15.5-6.2L21 8" /><path d="M21 3v5h-5" /><path d="M21 12a9 9 0 0 1-15.5 6.2L3 16" /><path d="M3 21v-5h5" /></svg>}
+                onClick={onRearrangeWeb}
+                paper large
+                title="Put the characters back in the automatic layout: the most connected in the middle, the rest in a ring."
+              />
             )}
             <span style={{ flex: 1 }} />
             {/* Show stickies and Show Peer questions left the toolbar (Ben,
@@ -2780,7 +3409,7 @@ export default function FreeformSandbox() {
           {/* There unless the writer hid it (its menu is how a set is picked or made). */}
           {/* Put away while the braindump panel is open (Ben, 2026-11-05); back when it closes. */}
           {!stripHidden && !dockOpen && (
-            <div style={{ padding: '0 10px 6px', background: dark ? '#141417' : '#fff', border: dark ? '1px solid #26262b' : '1px solid #ece5d7', borderTop: 'none', borderRadius: dockOpen ? 0 : '0 0 10px 10px', marginTop: -1 }}>
+            <div {...(importing ? ({ inert: '', 'data-import-lock': '' } as any) : null)} style={{ opacity: importing ? 0.55 : 1, padding: '0 10px 6px', background: dark ? '#141417' : '#fff', border: dark ? '1px solid #26262b' : '1px solid #ece5d7', borderTop: 'none', borderRadius: dockOpen ? 0 : '0 0 10px 10px', marginTop: -1 }}>
               {shownSet === SUBPLOTS_SET ? (
                 <SubplotStrip chips={subChips} suggestions={suggChips} dark={dark} openId={stripOpen} landing={landingSeq}
                   onOpen={onStripPill} onNew={() => { void makeSubplot(); }}
@@ -2788,27 +3417,60 @@ export default function FreeformSandbox() {
                   renderOpen={(c) => c.suggestionId
                     ? <StripCard dashed kicker="Suggested subplot" name={c.name} words={c.description} color={c.color} dark={dark} onClose={() => setStripOpen(null)}
                         actions={<>
-                          <button type="button" data-sugg-accept onClick={() => { void onAcceptSuggestion(c.suggestionId!); }} style={{ font: 'inherit', fontSize: 11.5, fontWeight: 700, padding: '3px 10px', borderRadius: 999, cursor: 'pointer', border: 'none', background: '#16a34a', color: '#fff' }}>Accept</button>
-                          <button type="button" data-sugg-dismiss onClick={() => { void onDismissSuggestion(c.suggestionId!); }} style={{ font: 'inherit', fontSize: 11.5, fontWeight: 600, padding: '3px 10px', borderRadius: 999, cursor: 'pointer', border: `1px solid ${dark ? '#3a3a42' : '#ddd8cc'}`, background: 'transparent', color: dark ? '#e8e8ec' : '#1d2230' }}>Dismiss</button>
+                          <Tip label="Make it one of your subplots" dark={dark}><button type="button" data-sugg-accept onClick={() => { void onAcceptSuggestion(c.suggestionId!); }} style={{ font: 'inherit', fontSize: 11.5, fontWeight: 700, padding: '3px 10px', borderRadius: 999, cursor: 'pointer', border: 'none', background: '#16a34a', color: '#fff' }}>Accept</button></Tip>
+                          <Tip label="Not this one: the suggestion goes" dark={dark}><button type="button" data-sugg-dismiss onClick={() => { void onDismissSuggestion(c.suggestionId!); }} style={{ font: 'inherit', fontSize: 11.5, fontWeight: 600, padding: '3px 10px', borderRadius: 999, cursor: 'pointer', border: `1px solid ${dark ? '#3a3a42' : '#ddd8cc'}`, background: 'transparent', color: dark ? '#e8e8ec' : '#1d2230' }}>Dismiss</button></Tip>
                         </>} />
                     : <StripCard kicker={`Subplot · ${scenesWord(c.scenes.length)}`} name={c.name} onName={(t) => onRenameSubplot(c.id, t)} words={subplotPath(c)} color={c.color} dark={dark} onOpenCard={() => { setScenesMode(false); setCharactersMode(false); setWorldMode(false); onFocusChange(c.id); }} onClose={() => setStripOpen(null)}
+                        openTip="Open the subplot's card: its scenes in order, with what each does to it"
                         addSlot={(() => {
                           // ADD A SCENE, DIRECT (Ben, 2026-11-07: "this click to add needs to be more
                           // direct and obvious"): the scenes not in it, in story order, and a new one.
                           const inIt = new Set(c.scenes.map((x) => x.id));
-                          return <AddPick dark={dark} stayOpen title="Add a scene to this subplot" testAttr="data-strip-add-scene" find="Find a scene" none="No scene by that name."
+                          return <Tip label="Add a scene to this subplot" dark={dark}><AddPick dark={dark} noTitle stayOpen title="Add a scene to this subplot" testAttr="data-strip-add-scene" find="Find a scene" none="No scene by that name."
                             options={scenesInOrder.filter((e) => !inIt.has(e.id)).map((e) => ({ id: e.id, name: cardTitle(e), color: '#3b82f6' }))}
                             onPick={(id) => toggleSubScene(c.id, id, false)}
                             onNew={{ label: 'New scene', run: () => { const id = makeCard('scene'); if (id) toggleSubScene(c.id, id, false); } }}
-                            trigger={{ label: '+ Add a scene', style: { font: 'inherit', fontSize: 11.5, fontWeight: 650, padding: '3px 10px', borderRadius: 999, cursor: 'pointer', border: `1px solid ${c.color}`, background: 'transparent', color: dark ? '#e6e6ea' : '#1d2230' } }} />;
+                            trigger={{ label: '+ Add a scene', style: { font: 'inherit', fontSize: 11.5, fontWeight: 650, padding: '3px 10px', borderRadius: 999, cursor: 'pointer', border: `1px solid ${c.color}`, background: 'transparent', color: dark ? '#e6e6ea' : '#1d2230', whiteSpace: 'nowrap' } }} /></Tip>;
                         })()}
                         hint="Click scenes on the board to add or take them out." hintStrong
-                        actions={<TrashButton dark={dark} label="subplot" testId="subplot-delete" onConfirm={() => onDeleteSubplot(c.id)} />} />} />
+                        actions={<Tip label="Delete this subplot (click twice). Its scenes stay; Undo brings it back." dark={dark}><TrashButton dark={dark} noTitle label="subplot" testId="subplot-delete" onConfirm={() => onDeleteSubplot(c.id)} /></Tip>} />} />
+              ) : shownSet === CHARACTERS_SET ? (
+                <SubplotStrip chips={charChips} suggestions={[]} dark={dark} openId={stripOpen} landing={landingSeq}
+                  onOpen={onStripPill}
+                  newSlot={(() => {
+                    // WHO TO FOLLOW: the story's characters not followed yet.
+                    const followed = new Set(charChips.map((c) => c.id));
+                    const next = nextCharacterColor(charChips);
+                    const options = parkedHere.filter((e) => e.type === 'character' && !followed.has(e.id)).map((e) => ({ id: e.id, name: cardTitle(e), color: next })).sort((a, b) => a.name.localeCompare(b.name));
+                    return <AddPick dark={dark} title="Follow a character" testAttr="data-follow-character" find="Find a character" none={options.length ? 'No one by that name.' : 'Everyone is followed.'}
+                      options={options} onPick={followCharacter}
+                      trigger={{ label: '+ Character', style: { flexShrink: 0, height: 28, padding: '0 12px', borderRadius: 999, border: `1px solid ${dark ? '#2a2a30' : '#e3dbcb'}`, background: 'transparent', color: dark ? '#8a8a93' : '#8a8578', font: 'inherit', fontSize: 12, fontWeight: 600, cursor: 'pointer', whiteSpace: 'nowrap' } }} />;
+                  })()}
+                  switcher={<SetSwitcher sets={setChoices} current={shownSet} dark={dark} onPick={setShownPick} onNew={() => { void onNewSet(); }} onRemove={(id) => { void onRemoveSet(id); }} onRename={onRenameSet} />}
+                  renderOpen={(c) => (
+                    <StripCard kicker={`Character · ${scenesWord(c.scenes.length)}`} name={c.name} words={subplotPath(c)} color={c.color} dark={dark}
+                      onOpenCard={() => { setScenesMode(false); setCharactersMode(false); setWorldMode(false); setFocusSlide('scenes'); onFocusChange(c.id); }} onClose={() => setStripOpen(null)}
+                      openTip={`Open ${c.name}'s card: their scenes in order, with a note and a turn on each`}
+                      headAction={<Tip label={`Stop following ${c.name}: their dots leave the scenes. ${c.name} and the scenes stay.`} dark={dark}>
+                        <button type="button" data-unfollow onClick={() => { setStripOpen(null); setFollow(c.id, '', 'Stopped following them'); }}
+                          style={{ font: 'inherit', fontSize: 11, fontWeight: 600, padding: '1px 8px', borderRadius: 999, cursor: 'pointer', border: `1px solid ${dark ? '#3a3a42' : '#ddd8cc'}`, background: 'transparent', color: dark ? '#a8a8b2' : '#7a7466', whiteSpace: 'nowrap' }}>Unfollow</button>
+                      </Tip>}
+                      addSlot={(() => {
+                        const inIt = new Set(c.scenes.map((x) => x.id));
+                        return <Tip label={`Put ${c.name} in another scene`} dark={dark}><AddPick dark={dark} noTitle stayOpen title={`Put ${c.name} in a scene`} testAttr="data-strip-add-scene" find="Find a scene" none="No scene by that name."
+                          options={scenesInOrder.filter((e) => !inIt.has(e.id)).map((e) => ({ id: e.id, name: cardTitle(e), color: '#3b82f6' }))}
+                          onPick={(id) => toggleCastScene(c.id, id, false)}
+                          onNew={{ label: 'New scene', run: () => { const id = makeCard('scene'); if (id) toggleCastScene(c.id, id, false); } }}
+                          trigger={{ label: '+ Add a scene', style: { font: 'inherit', fontSize: 11.5, fontWeight: 650, padding: '3px 10px', borderRadius: 999, cursor: 'pointer', border: `1px solid ${c.color}`, background: 'transparent', color: dark ? '#e6e6ea' : '#1d2230', whiteSpace: 'nowrap' } }} /></Tip>;
+                      })()}
+                      hint="Click scenes on the board to put them in or take them out." hintStrong
+                    />
+                  )} />
               ) : shownSet === SEQUENCES_SET ? (
                 <SequenceStrip chips={seqChips} dark={dark} active={colorFilter} onToggle={toggleFilter} onClear={() => setColorFilter(new Set())}
                   onOpen={onStripPill} onNew={() => { void makeSequence(); }} onReorder={onReorderSequences} landing={landingSeq}
                   openId={stripOpen}
-                  renderOpen={(c, n) => <StripCard kicker={`Sequence ${n} · ${scenesWord(c.scenes.length)}`} name={c.name} words={seqWords(c.id)} color={c.color} dark={dark} onOpenCard={() => { setScenesMode(false); setCharactersMode(false); setWorldMode(false); onFocusChange(c.id); }} onClose={() => setStripOpen(null)} />}
+                  renderOpen={(c, n) => <StripCard kicker={`Sequence ${n} · ${scenesWord(c.scenes.length)}`} name={c.name} words={seqWords(c.id)} color={c.color} dark={dark} openTip="Open the sequence's card: its scenes in order" onOpenCard={() => { setScenesMode(false); setCharactersMode(false); setWorldMode(false); onFocusChange(c.id); }} onClose={() => setStripOpen(null)} />}
                   switcher={<SetSwitcher sets={setChoices} current={shownSet} dark={dark} onPick={setShownPick} onNew={() => { void onNewSet(); }} onRemove={(id) => { void onRemoveSet(id); }} onRename={onRenameSet} />} />
               ) : <ColorLegend set={shown} counts={colorCountsHere} active={colorFilter} dark={dark} onToggle={toggleFilter} onClear={() => setColorFilter(new Set())} onName={onNameColor} onHeading={onHeading}
                 switcher={<SetSwitcher sets={setChoices} current={shownSet} dark={dark} onPick={setShownPick} onNew={() => { void onNewSet(); }} onRemove={(id) => { void onRemoveSet(id); }} onRename={onRenameSet} />}
@@ -2855,7 +3517,9 @@ export default function FreeformSandbox() {
         )}
         <div
           ref={stageWrapRef}
+          data-board-view
           className="cb-scroll"
+          data-import-lock={importing ? '' : undefined}
           data-focus-mode={focusMode ? '' : undefined}
           style={writingId || focusMode ? {
             // WRITING (Ben, 2026-10-08): somewhat full screen. The same board
@@ -2881,6 +3545,10 @@ export default function FreeformSandbox() {
           {showEmpty && (
             <BoardEmptyState
               onBraindump={() => setDockOpen(true)}
+              onImport={() => scriptInputRef.current?.click()}
+              {...(isDesktop() && auth && storyId
+                ? { onCowork: () => void startFdxCowork(), coworkTitle: 'Watch a Final Draft (.fdx) or Fountain (.fountain) screenplay: every save becomes a per-scene save + extraction on this board, like the script editor\'s auto-sync' }
+                : {})}
               onCreate={(k) => { const key = String(k); if (key === 'sticky') openDraft('sticky'); else makeCard(key === 'scene' ? 'scene' : 'character'); }}
               starters={[
                 { key: 'character', label: 'Character', hint: 'Someone the story is about', color: '#d4a24c' },
@@ -2927,10 +3595,12 @@ export default function FreeformSandbox() {
             onUndoAnswer={(id) => { void onUndoAnswer(id); }}
             undoBusyId={undoBusyId}
             onAnswerQuestion={(q, cardId, text) => { void onAnswerQuestion(q, cardId, text); }}
+            onPeerDiscuss={onPeerDiscuss}
             peerLive={peerLive}
             peerShown={peerShown}
             onFoldQuestion={onFoldQuestion}
             peerReading={peerBusy}
+            processing={importing || dumpBusy}
             peerCardNote={peerCardNote}
             peerSpot={peerSpot}
             peerSpotlight={peerSpotlight}
@@ -2943,6 +3613,7 @@ export default function FreeformSandbox() {
             lineLinks={lineLinks}
             onPlaceBeat={onPlaceBeat}
             onInsertBetween={onInsertBetween}
+            onInsertBeatBetween={insertBeatBetween}
             onMoveInLine={onMoveInLine}
             scenesLayout={scenesLayout}
             onReorderScene={onReorderScene}
@@ -2971,7 +3642,7 @@ export default function FreeformSandbox() {
             onAddHuddleTo={onAddHuddleTo}
             onNotYet={onNotYet}
             onPromote={(id, kind, t) => onPromote(id, kind as StoryFactKind, t)}
-            onPlaceCard={onPlaceCard}
+            onPlaceCard={data?.merged ? undefined : onPlaceCard}
             onDemoteCard={onDemoteCard}
             onEditDescription={onEditDescription}
             onEditTitle={onEditTitle}
@@ -2996,6 +3667,9 @@ export default function FreeformSandbox() {
             onUngroupSticky={onUngroupSticky}
             onDeleteCard={onDeleteCard}
             onAddCast={onAddCast}
+            charArc={charArc}
+            focusSlide={focusSlide}
+            onFocusSlideDone={() => setFocusSlide(null)}
             onTagSubplot={(arcId, sceneId) => toggleSubScene(arcId, sceneId, false)}
             onUntagSubplot={(arcId, sceneId) => toggleSubScene(arcId, sceneId, true)}
             onSetTransition={setSubTransition}
@@ -3073,10 +3747,72 @@ export default function FreeformSandbox() {
             onDone={() => { setPeerReceipt(null); setSpot(null); setPeerSpot(null); setPeerSpotlight(new Set()); }}
           />
         )}
+        {discussing && discussQ && (
+          <PeerDiscussion key={discussQ.id} q={discussQ} dark={dark} from={discussing.from}
+            about={(() => { const id = discussQ.attachedTo ?? ''; const e = (data?.entities ?? []).find((x) => x.id === id); return e ? cardTitle(e) : ((data?.world ?? []).find((w) => w.id === id)?.title ?? ''); })()}
+            pending={discussPending} sending={discussSending}
+            onSend={(t) => { void sendDiscuss(t); }} onAdd={addDiscussion} onClose={() => setDiscussing(null)} />
+        )}
+        {moveAsk && (
+          <>
+            <div aria-hidden onClick={() => setMoveAsk(null)} style={{ position: 'fixed', inset: 0, zIndex: 1300, background: dark ? 'rgba(0,0,0,.55)' : 'rgba(30,24,14,.38)' }} />
+            <div role="dialog" data-script-move aria-label="Move this story to the new board" style={{ position: 'fixed', zIndex: 1301, left: '50%', top: '50%', transform: 'translate(-50%,-50%)', width: 'min(440px, calc(100vw - 32px))', boxSizing: 'border-box', padding: '18px 20px 16px', borderRadius: 14, fontFamily: 'system-ui, sans-serif',
+              background: dark ? '#1e1e22' : '#fff', color: dark ? '#e8e8ec' : '#1d2230', boxShadow: '0 30px 80px rgba(30,24,14,.35)' }}>
+              <div style={{ fontSize: 15, fontWeight: 700 }}>This story has two boards</div>
+              <div style={{ fontSize: 13, lineHeight: 1.55, marginTop: 8, color: dark ? '#b4b4bc' : '#4f5463' }}>
+                {moveAsk.then === 'script' ? 'The script reads one board. Opening it moves' : 'The board is one board now. Moving'} this story onto it: the corkboard's {moveAsk.corkboard === 1 ? 'one card takes' : `${moveAsk.corkboard} cards take`} the board, and the {moveAsk.sandbox === 1 ? 'one card' : `${moveAsk.sandbox} cards`} only on the sandbox {moveAsk.sandbox === 1 ? 'is' : 'are'} put away. {moveAsk.sandbox === 1 ? 'It is' : 'They are'} kept and can be brought back.
+              </div>
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 16 }}>
+                <button type="button" onClick={() => setMoveAsk(null)} style={{ font: 'inherit', fontSize: 13, fontWeight: 600, padding: '8px 14px', borderRadius: 999, cursor: 'pointer', border: `1px solid ${dark ? '#3a3a42' : '#ddd8cc'}`, background: 'transparent', color: 'inherit' }}>Not now</button>
+                <button type="button" data-script-move-yes onClick={() => { void (moveAsk.then === 'script' ? moveOverThenScript() : moveOverHere()); }} style={{ font: 'inherit', fontSize: 13, fontWeight: 700, padding: '8px 14px', borderRadius: 999, cursor: 'pointer', border: 'none', background: '#ea580c', color: '#fff' }}>{moveAsk.then === 'script' ? 'Move it and open the script' : 'Move it over'}</button>
+              </div>
+            </div>
+          </>
+        )}
+        {/* Script import (the merged board): the file picker, the drop hint, the meter. */}
+        <input ref={scriptInputRef} type="file" accept={SCRIPT_ACCEPT} data-script-input style={{ display: 'none' }}
+          onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ''; if (f) void startImport(f); }} />
+        {scriptOver && !importing && (
+          <div data-script-drop aria-hidden style={{ position: 'fixed', inset: 12, zIndex: 170, pointerEvents: 'none', borderRadius: 16, border: '2.5px dashed #ea580c', background: dark ? 'rgba(234,88,12,.08)' : 'rgba(234,88,12,.06)', display: 'flex', alignItems: 'center', justifyContent: 'center', fontFamily: 'system-ui, sans-serif', fontSize: 16, fontWeight: 700, color: '#ea580c' }}>
+            Drop the script to build the board from it
+          </div>
+        )}
+        {/* The lock itself: nothing on the board takes a click or a key while
+            the import runs; the scroll box still scrolls. */}
+        {importing && <style>{'[data-import-lock] :is(button,input,textarea,select,a,[contenteditable],[role="button"],[data-stage-item],[data-world-strip],[data-strip-card]){pointer-events:none!important;user-select:none}'}</style>}
+        {importRun && (
+          <ImportMeter run={importRun} dark={dark} now={boardCounts}
+            onClose={() => setImportRun(null)}
+            onStopWaiting={() => setImportRun((r) => (r ? { ...r, error: 'Stopped waiting. The cards that landed are on the board; reload later to see any that are still on their way.' } : r))}
+            onOpenScript={() => navigate(`/freeform/${storyId}/script`)} />
+        )}
         {coachOn && (
-          <SandboxCoach steps={coachSteps} dark={dark} onStep={setCoachStep} onSkip={() => { markSandboxTourSeen(); tourWaitsTemplate.current = false; setCoachOn(false); }} />
+          <SandboxCoach key={coachKind} steps={coachKind === 'import' ? importCoachSteps : coachSteps} dark={dark} startId={coachStartId} onStep={(id) => { setCoachStep(id); if (storyId) saveTourAt(storyId, coachKind, id); }} onSkip={() => { markSandboxTourSeen(); if (storyId) clearTourAt(storyId); try { localStorage.setItem('ff-script-tour-seen', 'true'); } catch { /* this session only */ } tourWaitsTemplate.current = false; setCoachOn(false); }} />
         )}
       </Shell>
     </ThemeCtx.Provider>
+  );
+}
+
+/** The way to the script: rightmost in the header, an ink fill, an arrow that
+ *  leans right on hover (the script slides in from the right). */
+function ScriptButton({ busy, waiting, dark, onClick }: { busy: boolean;
+  /** An import is running: the script waits for it, and says nothing is opening. */
+  waiting?: boolean; dark: boolean; onClick: () => void }) {
+  const [hover, setHover] = useState(false);
+  const bg = dark ? (hover ? '#ffffff' : '#ececf0') : (hover ? '#2c3244' : '#1d2230');
+  const fg = dark ? '#16161a' : '#fff';
+  return (
+    <button type="button" data-script-open aria-label="Open the script" onClick={onClick} disabled={busy || waiting}
+      onMouseEnter={() => setHover(true)} onMouseLeave={() => setHover(false)}
+      title={waiting ? 'Waiting for the import to finish' : 'The whole script: every scene in story order, to read and write'}
+      style={{ display: 'inline-flex', alignItems: 'center', gap: 7, height: 30, padding: '0 12px 0 13px', borderRadius: 7, border: `1px solid ${bg}`, background: bg, color: fg,
+        fontFamily: 'system-ui, sans-serif', fontSize: 12.5, fontWeight: 700, letterSpacing: 0.1, whiteSpace: 'nowrap', cursor: busy ? 'progress' : waiting ? 'not-allowed' : 'pointer', opacity: waiting ? 0.45 : 1,
+        boxShadow: hover ? '0 4px 14px rgba(29,34,48,.28)' : '0 1px 4px rgba(29,34,48,.18)', transition: 'background 120ms ease-out, box-shadow 160ms ease-out' }}>
+      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" aria-hidden style={{ display: 'block' }}><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z" /><path d="M14 3v6h6" /><path d="M8 13h8M8 17h5" /></svg>
+      {busy ? 'Opening…' : 'Script'}
+      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2.4} strokeLinecap="round" strokeLinejoin="round" aria-hidden
+        style={{ display: 'block', transform: hover ? 'translateX(3px)' : 'none', transition: 'transform 160ms cubic-bezier(.2,.7,.2,1)' }}><path d="M5 12h14" /><path d="m13 6 6 6-6 6" /></svg>
+    </button>
   );
 }

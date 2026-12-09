@@ -1,5 +1,5 @@
 // Beats on the line (Ben, 2026-11-05).
-import { beatLinks, beatOf, beatSpots, sceneLine } from './sandboxBeats';
+import { beatDrift, beatLinks, beatOf, beatSpots, sceneLine } from './sandboxBeats';
 
 const L = (...ids: string[]) => ids.slice(1).map((to, i) => ({ from: ids[i], to }));
 
@@ -99,4 +99,20 @@ test('movable beats: where a dropped beat lands', () => {
   expect(beatPlaceAt(['B1', 'a', 'b', 'B3', 'c'], 2, isScene)).toEqual({ before: 'b' });
   expect(beatPlaceAt(['B1', 'a', 'b', 'B3', 'c'], 3, isScene)).toEqual({ before: 'c' });
   expect(beatPlaceAt(['B1', 'a', 'b'], 3, isScene)).toEqual({ after: 'b' });
+});
+
+test('the stored beats follow the line: a scene after a beat joins it, one before every beat leaves', () => {
+  const pre = [{ from: 'x', to: 't' }, { from: 't', to: 'y' }];
+  // Beat B sits right before t on the line (its own place), with nothing stored.
+  const beats = [{ id: 'B', color: '#000', scenes: [] as string[] }];
+  const r = beatLine(beats, ['x', 't', 'y'], pre, [{ from: 'B', to: 't' }]);
+  expect(r.line).toEqual(['x', 'B', 't', 'y']);
+  const ids = new Set(['B']);
+  const d = beatDrift(r.scenesOf, r.line, [{ from: 'B', to: 'x' }], ids);
+  expect(d.tag).toEqual([{ from: 'B', to: 't' }, { from: 'B', to: 'y' }]);
+  expect(d.untag).toEqual([{ from: 'B', to: 'x' }]);
+  // Once written, the line is the same and nothing is left to write.
+  const after = beatLine([{ id: 'B', color: '#000', scenes: ['t', 'y'] }], ['x', 't', 'y'], pre, [{ from: 'B', to: 't' }]);
+  expect(after.line).toEqual(r.line);
+  expect(beatDrift(after.scenesOf, after.line, [{ from: 'B', to: 't' }, { from: 'B', to: 'y' }], ids)).toEqual({ tag: [], untag: [] });
 });

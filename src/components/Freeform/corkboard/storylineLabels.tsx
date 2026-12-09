@@ -132,6 +132,45 @@ export function subplotsFrom(entities: ProjectEntity[], edges: ProjectEdges | un
   }));
 }
 
+/** THE CHARACTERS SET (Ben, 2026-11-13; Philip's "read screen time from
+ *  across the room"): the characters the writer follows, each in its own
+ *  colour, as dots on the scenes they are in. A character joins by taking a
+ *  colour here (set_colors.characters), the only thing the set stores. Its
+ *  scenes are its cast tags, in story order, each with the word its own arc
+ *  carries there ('' when none). Shaped like a subplot so the strip, the
+ *  path and the dots are the subplot's. */
+export const CHARACTERS_SET = 'characters';
+export function charactersFrom(entities: ProjectEntity[], edges: ProjectEdges | undefined, rank: (id: string) => number, title: (e: ProjectEntity) => string): SubplotChip[] {
+  const colorOf = (e: ProjectEntity) => { const m = (e as any).set_colors; const c = String(m && typeof m === 'object' ? (m[CHARACTERS_SET] ?? '') : '').toLowerCase(); return LABEL_PALETTE.includes(c) ? c : ''; };
+  const followed = entities.filter((e) => !e.deleted_at && e.type === 'character' && colorOf(e));
+  if (!followed.length) return [];
+  const scenes = new Set(entities.filter((e) => !e.deleted_at && e.type === 'event' && e.state === 'parked').map((e) => e.id));
+  const ownArc = new Map<string, string>();
+  for (const a of entities) if (!a.deleted_at && a.type === 'arc' && (a as any).character_id) ownArc.set(String((a as any).character_id), a.id);
+  const evokes = ((edges as any)?.evokes ?? []) as Array<{ event_id: string; arc_id: string; transition?: string }>;
+  const chips = followed.map((e) => {
+    const arc = ownArc.get(e.id);
+    const word = (sid: string) => String(evokes.find((x) => x.arc_id === arc && x.event_id === sid)?.transition ?? '');
+    return {
+      id: e.id,
+      name: title(e),
+      color: colorOf(e),
+      description: String(e.description ?? '').trim(),
+      scenes: (edges?.involves ?? []).filter((x) => x.to === e.id && scenes.has(x.from))
+        .map((x) => ({ id: x.from, transition: arc ? word(x.from) : '' }))
+        .sort((a, b) => rank(a.id) - rank(b.id)),
+    };
+  });
+  // Who comes in first leads, then by name.
+  const first = (c: SubplotChip) => (c.scenes.length ? rank(c.scenes[0].id) : 1e12);
+  return chips.sort((a, b) => first(a) - first(b) || a.name.localeCompare(b.name));
+}
+/** The next colour no followed character wears. */
+export function nextCharacterColor(chips: SubplotChip[]): string {
+  const taken = new Set(chips.map((c) => c.color));
+  return LABEL_PALETTE.find((c) => !taken.has(c)) ?? LABEL_PALETTE[chips.length % LABEL_PALETTE.length];
+}
+
 /** A subplot's path in story order: "introduces › complicates › resolves?".
  *  With no "resolves" the open end shows as a question. */
 export function subplotPath(chip: SubplotChip): string {
@@ -144,9 +183,11 @@ export function subplotPath(chip: SubplotChip): string {
 /** FIL-711: the Subplots set in the strip. A chip per subplot (its colour, name,
  *  scene count), pending suggestions as dashed "Suggested" chips, "+ subplot".
  *  A click opens a chip in place; the set never paints the frames. */
-export function SubplotStrip({ chips, suggestions, dark, onOpen, openId, renderOpen, onNew, switcher, landing }: {
+export function SubplotStrip({ chips, suggestions, dark, onOpen, openId, renderOpen, onNew, newSlot, switcher, landing }: {
   chips: SubplotChip[]; suggestions: SubplotChip[]; dark: boolean; onOpen: (id: string) => void; openId?: string | null;
-  renderOpen?: (chip: SubplotChip) => React.ReactNode; onNew?: () => void; switcher?: React.ReactNode; landing?: string | null }) {
+  renderOpen?: (chip: SubplotChip) => React.ReactNode; onNew?: () => void;
+  /** In place of + Subplot (the Characters set's picker of who to follow). */
+  newSlot?: React.ReactNode; switcher?: React.ReactNode; landing?: string | null }) {
   const muted = dark ? '#8a8a93' : '#8a8578';
   const ink = dark ? '#e6e6ea' : '#1d2230';
   const chip = (c: SubplotChip, suggested: boolean) => {
@@ -171,7 +212,8 @@ export function SubplotStrip({ chips, suggestions, dark, onOpen, openId, renderO
 <Chips scroll={true}>
       {chips.map((c) => chip(c, false))}
       {suggestions.map((c) => chip(c, true))}
-      {onNew && <button type="button" data-subplot-new onClick={onNew} title="Make a subplot" style={{ flexShrink: 0, height: 28, padding: '0 12px', borderRadius: 999, border: `1px solid ${dark ? '#2a2a30' : '#e3dbcb'}`, background: 'transparent', color: muted, font: 'inherit', fontSize: 12, fontWeight: 600, cursor: 'pointer', fontFamily: sans, whiteSpace: 'nowrap', display: 'inline-flex', alignItems: 'center', gap: 5 }}><span aria-hidden style={{ fontSize: 14, lineHeight: 1 }}>+</span>Subplot</button>}
+      {newSlot}
+      {!newSlot && onNew && <button type="button" data-subplot-new onClick={onNew} title="Make a subplot" style={{ flexShrink: 0, height: 28, padding: '0 12px', borderRadius: 999, border: `1px solid ${dark ? '#2a2a30' : '#e3dbcb'}`, background: 'transparent', color: muted, font: 'inherit', fontSize: 12, fontWeight: 600, cursor: 'pointer', fontFamily: sans, whiteSpace: 'nowrap', display: 'inline-flex', alignItems: 'center', gap: 5 }}><span aria-hidden style={{ fontSize: 14, lineHeight: 1 }}>+</span>Subplot</button>}
       </Chips>
       <span data-subplot-dots-note style={{ marginLeft: 'auto', flexShrink: 0, fontSize: 12, color: muted, paddingRight: 10 }}>Shown as dots on scenes</span>
     </div>
@@ -384,7 +426,7 @@ export function SetSwitcher({ sets, current, dark, onPick, onNew, onRemove, onRe
   const muted = dark ? '#82828c' : '#888';
   const line = dark ? '#2a2a30' : '#efe8da';
   const cur = sets.find((x) => x.id === current);
-  const ownSet = (id: string) => id !== SEQUENCES_SET && id !== SUBPLOTS_SET;
+  const ownSet = (id: string) => id !== SEQUENCES_SET && id !== SUBPLOTS_SET && id !== CHARACTERS_SET;
   const row: React.CSSProperties = { display: 'flex', alignItems: 'center', gap: 8, padding: '7px 8px', borderRadius: 6, border: 'none', background: 'transparent', color: ink, font: 'inherit', fontSize: 13, fontWeight: 600, cursor: 'pointer', textAlign: 'left', fontFamily: sans, width: '100%' };
   const iconBtn: React.CSSProperties = { display: 'inline-flex', alignItems: 'center', justifyContent: 'center', width: 24, height: 24, borderRadius: 5, border: 'none', background: 'transparent', color: muted, cursor: 'pointer', padding: 0, flexShrink: 0 };
   const stop = (e: React.SyntheticEvent) => e.stopPropagation();
@@ -544,7 +586,34 @@ export function notePill(el: Element | null | undefined) {
  *  kicker, name, two lines of words, "+ scene", Open card and a close. While
  *  it is open its scenes light on the board and a click adds or removes one.
  *  It scrolls itself into view. */
-export function StripCard({ kicker, name, onName, words, color, dark, hint, onAddScene, onOpenCard, onClose, actions, dashed, addSlot, hintStrong = false }: {
+/** A QUICK TOOLTIP (Ben, 2026-11-13: "right now we have the default html
+ *  tooltips"): a small dark label above the control, shown after a short
+ *  pause, gone on leave or press. In a portal, so a clipped strip cannot hide
+ *  it. Wrap the control; give it no title of its own. */
+export function Tip({ label, children, dark = false }: { label: string; children: React.ReactNode; dark?: boolean }) {
+  const ref = useRef<HTMLSpanElement | null>(null);
+  const timer = useRef<number | null>(null);
+  const [at, setAt] = useState<{ x: number; y: number } | null>(null);
+  const hide = () => { if (timer.current) window.clearTimeout(timer.current); timer.current = null; setAt(null); };
+  useEffect(() => () => { if (timer.current) window.clearTimeout(timer.current); }, []);
+  return (
+    <span ref={ref} data-tip={label} style={{ display: 'inline-flex', flexShrink: 0 }}
+      onMouseEnter={() => { if (timer.current) window.clearTimeout(timer.current); timer.current = window.setTimeout(() => { const r = ref.current?.getBoundingClientRect(); if (r) setAt({ x: r.left + r.width / 2, y: r.top }); }, 280); }}
+      onMouseLeave={hide} onPointerDown={hide}>
+      {children}
+      {at && typeof document !== 'undefined' && createPortal(
+        <div role="tooltip" data-tip-bubble style={{ position: 'fixed', left: Math.max(8, Math.min(at.x, (typeof window !== 'undefined' ? window.innerWidth : 2000) - 8)), top: at.y - 8, transform: 'translate(-50%, -100%)', zIndex: 10000, pointerEvents: 'none',
+          maxWidth: 240, padding: '6px 9px', borderRadius: 7, fontFamily: sans, fontSize: 11.5, fontWeight: 500, lineHeight: 1.4, textAlign: 'center',
+          background: dark ? '#f1f1f4' : '#1d2230', color: dark ? '#1d2230' : '#fff', boxShadow: '0 6px 18px rgba(0,0,0,.18)' }}>
+          {label}
+        </div>,
+        document.body,
+      )}
+    </span>
+  );
+}
+
+export function StripCard({ kicker, name, onName, words, color, dark, hint, onAddScene, onOpenCard, onClose, actions, dashed, addSlot, hintStrong = false, openTip, headAction }: {
   kicker: string; name: string; onName?: (name: string) => void; words?: string; color: string; dark: boolean; hint?: string;
   onAddScene?: () => void; onOpenCard?: () => void; onClose: () => void;
   /** A control in place of "+ scene" (a subplot's Add a scene picker). */
@@ -554,6 +623,10 @@ export function StripCard({ kicker, name, onName, words, color, dark, hint, onAd
   hintStrong?: boolean;
   /** FIL-711: more buttons (a suggestion's Accept / Dismiss); a dashed frame for a suggestion. */
   actions?: React.ReactNode; dashed?: boolean;
+  /** What Open card does, said on hover. */
+  openTip?: string;
+  /** A small worded control beside the close (a character's Unfollow). */
+  headAction?: React.ReactNode;
   }) {
   const ref = useRef<HTMLDivElement | null>(null);
   const bodyRef = useRef<HTMLDivElement | null>(null);
@@ -592,9 +665,14 @@ export function StripCard({ kicker, name, onName, words, color, dark, hint, onAd
       <div ref={bodyRef} style={{ width: 280 - 12 - 6 - 1.5 - 12, minWidth: 0 }}>
       <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
         <span data-strip-kicker style={{ fontSize: 9.5, fontWeight: 700, letterSpacing: '.6px', textTransform: 'uppercase', color: col, flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{kicker}</span>
-        <button type="button" data-strip-close onClick={onClose} aria-label="Close" title="Close (Esc)" style={{ border: 'none', background: 'transparent', color: muted, cursor: 'pointer', padding: 0, width: 18, height: 18, display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}>
+        {headAction}
+        {/* A card with its own head control has no ×: one control there is
+            enough (Ben, 2026-11-13); Esc or a click on the board closes it. */}
+        {!headAction && <Tip label="Close (Esc)" dark={dark}>
+        <button type="button" data-strip-close onClick={onClose} aria-label="Close" style={{ border: 'none', background: 'transparent', color: muted, cursor: 'pointer', padding: 0, width: 18, height: 18, display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}>
           <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2.6} strokeLinecap="round" aria-hidden><path d="M18 6 6 18" /><path d="m6 6 12 12" /></svg>
         </button>
+        </Tip>}
       </div>
       {onName
         ? <InlineText testId="strip-card-name" value={name} multiline={false} placeholder="name it" onSave={onName} style={{ fontSize: 13.5, fontWeight: 700, color: ink, marginTop: 3, display: 'block' }} />
@@ -602,7 +680,7 @@ export function StripCard({ kicker, name, onName, words, color, dark, hint, onAd
       {words && <div data-strip-words style={{ fontSize: 11.5, lineHeight: 1.45, color: dark ? '#b4b4bc' : '#55524a', marginTop: 3, display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden' }}>{words}</div>}
       <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 8 }}>
         {addSlot ?? (onAddScene && <button type="button" data-strip-add-scene onClick={onAddScene} style={btn}>+ scene</button>)}
-        {onOpenCard && <button type="button" data-strip-open-card onClick={onOpenCard} style={btn}>Open card ↗</button>}
+        {onOpenCard && <Tip label={openTip ?? 'Open its card'} dark={dark}><button type="button" data-strip-open-card onClick={onOpenCard} style={btn}>Open card ↗</button></Tip>}
         {actions}
       </div>
       {hint && (hintStrong

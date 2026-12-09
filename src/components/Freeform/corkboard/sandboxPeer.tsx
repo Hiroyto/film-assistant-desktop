@@ -24,6 +24,8 @@ import type { PeerAnswerReceipt, SandboxFragment } from '../../../lib/freeformAp
 import InternIcon from '../InternIcon';
 import { PEER_BLUE, PEER_BLUE_INK, PEER_BLUE_LIGHT } from '../tokens';
 import { PAPER } from './sandbox';
+import { Tip } from './storylineLabels';
+import { TrashButton } from './sandboxTrash';
 
 export const PEER_STICKY_W = 168;
 const SERIF = "'Iowan Old Style','Palatino Linotype',Palatino,'Book Antiqua',Georgia,serif";
@@ -139,7 +141,7 @@ const alone = (fn: () => void) => (e: React.MouseEvent) => { e.stopPropagation()
  *  like any sticky. Answer opens the sticky itself into a place to write
  *  (Ben, 2026-10-20: smooth, and part of the paper, not a form field); what
  *  is sent is placed on the board by the answer read, wherever it belongs. */
-export function PeerQuestionSticky({ q, dark, onAnswer, answerBusy, onDismiss, answering: answeringProp, onAnsweringChange, live, onFold, onUndo, undoBusy = false, fresh, spot, clickOpens = false }: { q: SandboxFragment; dark: boolean;
+export function PeerQuestionSticky({ q, dark, onAnswer, answerBusy, onDismiss, answering: answeringProp, onAnsweringChange, live, onFold, onUndo, undoBusy = false, fresh, spot, clickOpens = false, onDiscuss }: { q: SandboxFragment; dark: boolean;
   /** A click anywhere on the sticky opens it to answer (Ben, 2026-10-21);
    *  Dismiss still needs its own click. In a focus the board decides
    *  (a still click opens, a drag does not). */
@@ -162,13 +164,26 @@ export function PeerQuestionSticky({ q, dark, onAnswer, answerBusy, onDismiss, a
   onDismiss?: () => void;
   /** The board holds which sticky is open, so the stickies around it make room. */
   answering?: boolean;
-  onAnsweringChange?: (open: boolean) => void }) {
+  onAnsweringChange?: (open: boolean) => void;
+  /** DISCUSS IT FIRST (Ben, 2026-11-13): the sticky grows into a discussion
+   *  with the Peer, over the board; `from` is where it grows from. */
+  onDiscuss?: (from: DOMRect) => void }) {
   const p = PAPER.question;
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const turns = (q.peer?.discussion ?? []).filter((t) => t.who === 'writer').length;
+  const discuss = onDiscuss ? () => { const r = rootRef.current?.getBoundingClientRect(); if (r) onDiscuss(r); } : undefined;
+  const discussTip = turns
+    ? 'Pick the discussion up where you left off. Nothing changes on the card until you add it.'
+    : 'Talk it through with the Peer first. It asks and reads; it never writes for you. Nothing changes on the card until you add it.';
   const ink = dark ? '#f2f8fa' : '#20363d';
   const [own, setOwn] = useState(false);
   const answering = answeringProp ?? own;
   const setAnswering = (v: boolean) => { if (onAnsweringChange) onAnsweringChange(v); else setOwn(v); };
-  const [draft, setDraft] = useState('');
+  // After an undo the question is open again with its earlier answer kept:
+  // that answer starts the next one (Ben, 2026-11-14).
+  const earlier = (q.peer?.state ?? 'open') === 'open' ? (q.peer?.answer ?? '') : '';
+  const [draft, setDraft] = useState(earlier);
+  useEffect(() => { if (earlier) setDraft((d) => d || earlier); }, [earlier]);
   const box = useRef<HTMLTextAreaElement | null>(null);
   // Focus the moment it opens, so no first keystroke is lost (a delayed
   // focus dropped the first words typed straight after Answer).
@@ -187,18 +202,21 @@ export function PeerQuestionSticky({ q, dark, onAnswer, answerBusy, onDismiss, a
     // line while it is read in, then what it added. Never into a void.
     const receipt = q.peer?.receipt;
     const lines = receiptLines(receipt);
+    // ANSWERED IN A DISCUSSION (Ben, 2026-11-14, option A): the sticky leads
+    // with what went onto the board; the exchange is one click away.
+    const fromTalk = q.peer?.answerVia === 'discussion';
     const rule = `1px solid ${dark ? 'rgba(255,255,255,.2)' : 'rgba(32,54,61,.15)'}`;
     return (
-      <div data-peer-question={q.id} data-peer-state={state} onClick={(e) => e.stopPropagation()}
+      <div ref={rootRef} data-peer-question={q.id} data-peer-state={state} onClick={(e) => e.stopPropagation()}
         style={{ width: PEER_ANSWER_W, boxSizing: 'border-box', padding: '10px 14px 9px', borderRadius: 1, background: dark ? p.dark : p.light, color: ink,
           boxShadow: dark ? `0 4px 12px rgba(0,0,0,.55), 0 0 0 1.5px ${p.glow}, 0 0 18px ${p.glow}` : '0 4px 8px rgba(0,0,0,.08), 0 14px 26px rgba(14,116,144,.14)',
           cursor: 'grab', userSelect: 'none', animation: 'ffpeertaken 360ms cubic-bezier(.2,.7,.2,1) both' }}>
         <span style={{ display: 'flex', alignItems: 'center', gap: 5, fontFamily: 'system-ui, sans-serif', fontSize: 9, textTransform: 'uppercase', letterSpacing: '.6px', fontWeight: 700, color: peerInk(dark), marginBottom: 5 }}>
           <InternIcon size={13} ariaLabel="A question from the Peer" />Peer
-          <span style={{ marginLeft: 'auto', textTransform: 'none', letterSpacing: 0, fontWeight: 600, opacity: .8 }}>{state === 'answered' ? 'Answered' : 'Taking it in'}</span>
+          <span data-peer-status style={{ marginLeft: 'auto', textTransform: 'none', letterSpacing: 0, fontWeight: 600, opacity: .8 }}>{state === 'answered' ? (fromTalk ? 'Answered in a discussion' : 'Answered') : 'Taking it in'}</span>
         </span>
         <div style={{ fontFamily: SERIF, fontSize: 12, lineHeight: 1.35, opacity: .72 }}>{q.text}</div>
-        <div data-peer-given style={{ marginTop: 7, paddingTop: 6, borderTop: rule, fontFamily: SERIF, fontSize: 13, lineHeight: 1.45, whiteSpace: 'pre-wrap' }}>{q.peer?.answer}</div>
+        {!fromTalk && <div data-peer-given style={{ marginTop: 7, paddingTop: 6, borderTop: rule, fontFamily: SERIF, fontSize: 13, lineHeight: 1.45, whiteSpace: 'pre-wrap' }}>{q.peer?.answer}</div>}
         <div data-peer-receipt style={{ marginTop: 7, paddingTop: 6, borderTop: rule, fontFamily: 'system-ui, sans-serif', fontSize: 11, lineHeight: 1.45 }}>
           {state === 'answering' ? (
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7, color: peerInk(dark), fontWeight: 600 }}>
@@ -207,14 +225,15 @@ export function PeerQuestionSticky({ q, dark, onAnswer, answerBusy, onDismiss, a
             </span>
           ) : (
             <>
-              <div style={{ fontWeight: 700, fontSize: 9.5, textTransform: 'uppercase', letterSpacing: '.6px', color: peerInk(dark), marginBottom: 3 }}>{receipt?.undone ? 'Taken back' : lines.length ? 'Added' : 'Kept'}</div>
+              <div style={{ fontWeight: 700, fontSize: 9.5, textTransform: 'uppercase', letterSpacing: '.6px', color: peerInk(dark), marginBottom: 3 }}>{receipt?.undone ? 'Taken back' : lines.length ? (fromTalk ? 'Added to the board' : 'Added') : 'Kept'}</div>
               {lines.length
                 ? lines.map((l) => <div key={l} data-peer-receipt-line style={{ display: 'flex', gap: 6 }}><span style={{ color: peerInk(dark) }}>+</span><span>{l}</span></div>)
-                : <div style={{ opacity: .75 }}>{receipt?.undone ? 'Your answer stays here; nothing it placed is on the board.' : receipt?.failed ? 'Kept with the question; the Peer could not place it just now.' : 'Kept with the question; nothing new to place.'}</div>}
-              {(onFold || (onUndo && lines.length > 0)) && (
+                : <div style={{ opacity: .75 }}>{receipt?.undone ? 'Your answer stays here; nothing it placed is on the board.' : receipt?.failed ? 'Kept with the question; the Peer could not place it just now.' : fromTalk ? 'Nothing new to place from the discussion; it stays with the question.' : 'Kept with the question; nothing new to place.'}</div>}
+              {(onFold || (onUndo && lines.length > 0) || (discuss && turns > 0)) && (
                 <div style={{ display: 'flex', gap: 10, marginTop: 4 }}>
+                  {discuss && turns > 0 && <Tip label={discussTip} dark={dark}><button type="button" {...stopPointer} data-peer-discuss onClick={alone(discuss)} style={{ ...quiet, opacity: .85 }}>{fromTalk ? 'Read the discussion' : 'Discussion'}</button></Tip>}
                   <span style={{ flex: 1 }} />
-                  {onUndo && lines.length > 0 && <button type="button" {...stopPointer} data-peer-undo disabled={undoBusy} onClick={alone(onUndo)} title="Take back everything this answer placed; your answer stays on the question" style={quiet}>{undoBusy ? 'Taking back' : 'Undo'}</button>}
+                  {onUndo && lines.length > 0 && <button type="button" {...stopPointer} data-peer-undo disabled={undoBusy} onClick={alone(onUndo)} title="Take back what this answer placed and open the question again. Your answer is kept, to add to." style={quiet}>{undoBusy ? 'Taking back' : 'Undo'}</button>}
                   {onFold && <button type="button" {...stopPointer} data-peer-fold onClick={alone(onFold)} title="Fold it onto the card; it stays on the card's Peer pill" style={quiet}>Done</button>}
                 </div>
               )}
@@ -226,6 +245,7 @@ export function PeerQuestionSticky({ q, dark, onAnswer, answerBusy, onDismiss, a
   }
   return (
     <div
+      ref={rootRef}
       data-peer-question={q.id}
       {...(fresh ? { 'data-peer-fresh': '' } : {})}
       {...(spot ? { 'data-peer-spot': '' } : {})}
@@ -266,18 +286,19 @@ export function PeerQuestionSticky({ q, dark, onAnswer, answerBusy, onDismiss, a
         </div>
       )}
       {(onAnswer || onDismiss) && (
-        <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginTop: 5 }}>
-          {onAnswer && !answering && <button type="button" {...stopPointer} data-peer-answer-open onClick={alone(() => { setAnswering(true); box.current?.focus({ preventScroll: true }); })} title="Answer it here; it goes in as a dump on this card" style={act}>Answer</button>}
+        <div style={{ display: 'flex', alignItems: 'center', gap: '2px 8px', marginTop: 5, flexWrap: 'wrap' }}>
+          {onAnswer && !answering && <Tip label="Write your answer here. It goes straight onto the card." dark={dark}><button type="button" {...stopPointer} data-peer-answer-open onClick={alone(() => { setAnswering(true); box.current?.focus({ preventScroll: true }); })} style={act}>Answer</button></Tip>}
+          {discuss && !answering && <Tip label={discussTip} dark={dark}><button type="button" {...stopPointer} data-peer-discuss onClick={alone(discuss)} style={{ ...act, display: 'inline-flex', alignItems: 'center', gap: 4 }}>Discuss{turns > 0 && <span data-peer-discuss-dot aria-label="a discussion is saved here" style={{ width: 6, height: 6, borderRadius: '50%', background: peerInk(dark), display: 'inline-block' }} />}</button></Tip>}
           {onAnswer && answering && (
-            <button type="button" {...stopPointer} data-peer-send onClick={alone(send)} disabled={!canSend} title={answerBusy || 'Send (⌘↵): it lands on the card like a dump'}
+            <button type="button" {...stopPointer} data-peer-send onClick={alone(send)} disabled={!canSend} title={answerBusy || undefined}
               style={{ ...act, display: 'inline-flex', alignItems: 'center', gap: 5, opacity: canSend ? 1 : 0.45, cursor: canSend ? 'pointer' : 'default' }}>
-              Send<span style={{ fontWeight: 500, opacity: .7 }}>⌘↵</span>
+              Add it to the card<span style={{ fontWeight: 500, opacity: .7 }}>⌘↵</span>
             </button>
           )}
-          <span style={{ flex: 1 }} />
+          {/* Pushed to the right with a margin, not a spacer, so one row holds it. */}
           {answering
-            ? <button type="button" {...stopPointer} onClick={alone(() => setAnswering(false))} title="Not now (Esc)" style={quiet}>Cancel</button>
-            : onDismiss && <button type="button" {...stopPointer} data-peer-dismiss onClick={alone(onDismiss)} title="Put this question away; it is not asked again" style={quiet}>Dismiss</button>}
+            ? <button type="button" {...stopPointer} onClick={alone(() => setAnswering(false))} title="Not now (Esc)" style={{ ...quiet, marginLeft: 'auto' }}>Cancel</button>
+            : onDismiss && <span style={{ marginLeft: 'auto', display: 'inline-flex' }}><Tip label="Delete this question (click twice). It is not asked again." dark={dark}><span data-peer-dismiss style={{ display: 'inline-flex' }}><TrashButton dark={dark} label="question" size={13} noTitle testId="peer-question" onConfirm={onDismiss} /></span></Tip></span>}
         </div>
       )}
     </div>
