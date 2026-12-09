@@ -119,11 +119,13 @@ export function mountCustomChrome(win: BrowserWindow, appWebPreferences: WebPref
   });
 
   // ---- Layout: o app ocupa tudo abaixo da faixa ----------------------------
+  // O app está em tela cheia HTML (o Focus do Sandbox): ver o bloco abaixo.
+  let htmlFullScreen = false;
   const layout = (): void => {
     if (win.isDestroyed()) return;
     const { width, height } = win.contentView.getBounds();
     // Tela cheia: os controles nativos somem, a faixa também.
-    const top = win.isFullScreen() ? 0 : TITLEBAR_H;
+    const top = win.isFullScreen() || htmlFullScreen ? 0 : TITLEBAR_H;
     view.setBounds({ x: 0, y: top, width, height: Math.max(0, height - top) });
     // macOS: sheets (diálogos, file pickers, confirm) descem abaixo da faixa, não do topo.
     if (isMac) win.setSheetOffset(top);
@@ -134,6 +136,34 @@ export function mountCustomChrome(win: BrowserWindow, appWebPreferences: WebPref
   win.contentView.on('bounds-changed', layout);
   win.on('enter-full-screen', layout);
   win.on('leave-full-screen', layout);
+
+  // ---- Tela cheia pedida pelo app (2026-12-01) ------------------------------
+  // O Focus do Sandbox pede `document.documentElement.requestFullscreen()`. Numa
+  // WebContentsView isso enche só a view: a janela continuava com a faixa e a barra
+  // de tarefas, e o usuário via o "tela cheia" sem ocupar a tela. Aqui o pedido
+  // leva a JANELA à tela cheia, e o fim dele (Esc, "Leave focus") a traz de volta.
+  // Uma janela que já estava em tela cheia antes do pedido fica como estava.
+  let ownsFullScreen = false;
+  appWc.on('enter-html-full-screen', () => {
+    htmlFullScreen = true;
+    if (!win.isDestroyed() && !win.isFullScreen()) {
+      ownsFullScreen = true;
+      win.setFullScreen(true);
+    }
+    layout();
+  });
+  appWc.on('leave-html-full-screen', () => {
+    htmlFullScreen = false;
+    if (ownsFullScreen && !win.isDestroyed() && win.isFullScreen()) win.setFullScreen(false);
+    ownsFullScreen = false;
+    layout();
+  });
+  // A janela saiu da tela cheia por outro caminho (botão verde, atalho do SO)
+  // com o app ainda em tela cheia HTML: o app sai junto, senão a faixa não volta.
+  win.on('leave-full-screen', () => {
+    if (!htmlFullScreen || appWc.isDestroyed()) return;
+    void appWc.executeJavaScript('document.fullscreenElement ? document.exitFullscreen() : undefined').catch(() => {});
+  });
 
   // A janela ganhar foco devolve o teclado ao app.
   win.on('focus', focusApp);
@@ -182,7 +212,14 @@ export function mountCustomChrome(win: BrowserWindow, appWebPreferences: WebPref
   };
   const sample = async (): Promise<string | null> => {
     if (win.isDestroyed() || appWc.isDestroyed() || win.isMinimized() || !win.isVisible()) return null;
-    const img = await appWc.capturePage({ x: 0, y: 0, width: 4, height: 1 });
+    // Em tela cheia a faixa não aparece: nada a ler.
+    if (win.isFullScreen() || htmlFullScreen) return null;
+    // A página INTEIRA, recortada depois. Um capturePage COM retângulo deixa esse
+    // tamanho preso no renderer e, em tela cheia HTML, o próximo setBounds da view o
+    // aplica ao viewport: o board "em tela cheia" ficava com 4x1 px (Electron 42,
+    // medido em 2026-12-01; uma captura inteira depois não desfaz). A inteira custa
+    // uma leitura da GPU do quadro todo a cada amostra; por isso só com foco.
+    const img = (await appWc.capturePage()).crop({ x: 0, y: 0, width: 4, height: 1 });
     if (img.isEmpty()) return null;
     const px = img.toBitmap(); // BGRA
     if (px.length < 4 || px[3] < 255) return null; // ainda não pintou

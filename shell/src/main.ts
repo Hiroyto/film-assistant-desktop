@@ -69,7 +69,15 @@ function hardenWebContents(wc: WebContents): void {
   });
   wc.on('will-attach-webview', (event) => event.preventDefault());
   // Sem pedidos de permissão (câmera, mic, notificações, …) — o app não usa nenhum.
-  wc.session.setPermissionRequestHandler((_wc, permission, callback) => {
+  // Exceção (2026-12-01): tela cheia. O Focus do Sandbox pede
+  // `document.documentElement.requestFullscreen()`; negado, o board enchia só a
+  // view do app e a janela ficava como estava. Liberado só para o app, e a janela
+  // vai junto (window/chrome.ts, enter-html-full-screen).
+  wc.session.setPermissionRequestHandler((requester, permission, callback) => {
+    if (permission === 'fullscreen' && requester === wc) {
+      callback(true);
+      return;
+    }
     console.warn('[security] permissão negada:', permission);
     callback(false);
   });
