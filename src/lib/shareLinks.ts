@@ -22,12 +22,19 @@ import {
 } from './shareSnapshot';
 
 export type {
-  BoardLayoutInput, ShareScope, SharedBlock, SharedBoard, SharedCanvas, SharedCanvasCard, SharedScene, SharedScript, SharedScriptScene, SharedSection, SharedSnapshot,
+  BoardLayoutInput, ShareScope, SharedBlock, SharedBoard, SharedCanvas, SharedCanvasCard, SharedSandbox, SharedScene, SharedScript, SharedScriptScene, SharedSection, SharedSnapshot,
 } from './shareSnapshot';
-export { buildSharedBoard, isEmptySnapshot } from './shareSnapshot';
+export { buildSharedBoard, buildSharedSandbox, isEmptySnapshot } from './shareSnapshot';
+
+/** THE SHARE BUTTON, OFF FOR NOW (2026-12-09, the writer's call): the
+ *  corkboard's and the Sandbox's "Share" and the dialog behind them stay out
+ *  of the toolbar until this is true again. The lib, the /share/:token page
+ *  and the Lambda are untouched; links already made keep working. Typed as
+ *  boolean so the pages' conditions stay ordinary, not constant. */
+export const SHARE_LINKS_ENABLED: boolean = false;
 
 export const SHARE_SCOPES: Array<{ id: ShareScope; label: string; blurb: string }> = [
-  { id: 'board', label: 'Board only', blurb: 'Your board as you arranged it, with the cast and locations.' },
+  { id: 'board', label: 'Board only', blurb: 'Your board as you arranged it: cards, beats and stickies.' },
   { id: 'both', label: 'Script and board', blurb: 'The board, plus the screenplay pages.' },
   { id: 'script', label: 'Script only', blurb: 'The screenplay pages, nothing else.' },
 ];

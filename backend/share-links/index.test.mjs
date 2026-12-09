@@ -268,14 +268,21 @@ test('abrir ao vivo: lê a história agora e monta o retrato aqui, com o filtro;
   ]);
 
   const { board, script } = got.body.snapshot;
-  assert.deepEqual(board.sections.map((s) => [s.title, s.scenes.map((x) => `${x.number}:${x.title}`)]), [['', ['1:Empty crate']], ['Act II', ['2:The pier']]]);
+  // Board unificado (2026-11): o Sandbox É o board, então o retrato ao vivo leva
+  // `board.sandbox` com TODA carta do board — parked e backstory inclusas, como
+  // o roteirista as vê. As seções e o roteiro seguem só as cenas CONTADAS (a cena
+  // parked entra solta; a de backstory não — a mesma régua da página de roteiro).
+  assert.deepEqual(board.sections.map((s) => [s.title, s.scenes.map((x) => `${x.number}:${x.title}`)]), [['', ['1:Empty crate']], ['Act II', ['2:The pier']], ['', ['3:Sandbox scene']]]);
   assert.deepEqual(board.characters, [{ id: 'c1', name: 'Voss', description: 'A tired detective.', scenes: 1 }]);
   // O card que o dono moveu está onde ele o deixou; o outro, no auto-layout.
   assert.deepEqual(board.canvas.cards.find((c) => c.id === 'e1'), { id: 'e1', kind: 'scene', x: 500, y: 60 });
   assert.ok(Number.isFinite(board.canvas.cards.find((c) => c.id === 'e2').y));
+  // O Sandbox do retrato: toda carta do board, inclusive a parked e a de backstory.
+  assert.deepEqual([...(board.sandbox.entities ?? [])].map((e) => `${e.type}:${e.id}`).sort(), ['character:c1', 'event:back', 'event:e1', 'event:e2', 'event:parked', 'sequence:s1']);
   assert.deepEqual(script.scenes, [{ id: 'e1', title: 'Empty crate', number: 1, blocks: [{ type: 'scene', text: 'INT. WAREHOUSE - NIGHT' }, { type: 'dialogue', text: "It's empty." }] }]);
-  // Lixeira, sandbox, não aceitas, backstory e as ferramentas do roteirista ficam no servidor.
-  assert.doesNotMatch(JSON.stringify(got.body), /PRIVATE|Deleted scene|Sandbox scene|Staged scene|Backstory scene|INT\. DELETED|evidence_quote|open_dimensions|logs/);
+  // O cru não sai: lixeira, cena não aceita (staged), texto privado do Peer,
+  // tensões, citações e logs ficam no servidor.
+  assert.doesNotMatch(JSON.stringify(got.body), /PRIVATE|Deleted scene|Staged scene|INT\. DELETED|evidence_quote|open_dimensions|logs/);
 });
 
 test('ao vivo: o escopo decide o que é lido', async () => {

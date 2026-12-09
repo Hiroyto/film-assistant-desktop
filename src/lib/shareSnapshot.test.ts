@@ -4,7 +4,7 @@
 import fs from 'fs';
 import ts from 'typescript';
 import { blocksFromScreenplayHtml } from './screenplayExport';
-import { blocksFromHtmlText, buildShareSnapshot, buildSharedScript, type ShareGraph } from './shareSnapshot';
+import { blocksFromHtmlText, buildShareSnapshot, buildSharedSandbox, buildSharedScript, isEmptySnapshot, type ShareGraph } from './shareSnapshot';
 import type { ProjectEntity } from './freeformApi';
 
 // eslint-disable-next-line @typescript-eslint/no-var-requires
@@ -14,7 +14,7 @@ const ent = (id: string, type: ProjectEntity['type'], over: Partial<ProjectEntit
 const p = (type: string, text: string): string => `<p data-line-type="${type}">${text}</p>`;
 
 /** Uma história com tudo que o retrato trata: solta + sequências, relação,
- *  cores, sub-eventos, e o que tem de ficar de fora. */
+ *  cores, sub-eventos, stickies e mundo (o Sandbox), e o que tem de ficar de fora. */
 function story(): ShareGraph {
   const pair = (from: string, to: string) => ({ from, to });
   return {
@@ -44,7 +44,19 @@ function story(): ShareGraph {
       cross_precedes: [pair('e2', 's1')],
       involves: [pair('e1', 'c1'), pair('e3', 'c2'), pair('e4', 'c2'), pair('e4', 'c1'), pair('e5', 'c3')],
       occurs_in: [pair('e1', 'l1')],
+      structural: [{ from: 'c1', to: 'c2', predicate: 'works_with', evidence_quote: 'PRIVATE_EDGE' }],
     },
+    // O Sandbox: stickies (um fechado, um do Peer, um pendurado numa carta apagada) e uma entrada de mundo.
+    fragments: [
+      { id: 'f1', kind: 'idea', author: 'extractor', text: 'The chalk marks are wiped.', source: 'DUMP_SENTENCE', label: '', about: '', open: true, dumpId: 'd1', attachedTo: null, clusterId: 'h1', createdAt: '2026-11-01T00:00:00Z' },
+      { id: 'f2', kind: 'note', author: 'writer', text: 'On Voss.', source: '', label: 'mood', about: 'Voss', open: true, dumpId: 'd1', attachedTo: 'c1', clusterId: null, createdAt: '2026-11-02T00:00:00Z', color: 'pink' },
+      { id: 'f3', kind: 'idea', author: 'extractor', text: 'RESOLVED_STICKY', source: '', label: '', about: '', open: false, dumpId: 'd1', attachedTo: null, clusterId: null, createdAt: '2026-11-03T00:00:00Z' },
+      { id: 'q1', kind: 'question', author: 'peer', text: 'PEER_QUESTION', source: '', label: '', about: '', open: true, dumpId: '', attachedTo: 'e1', clusterId: null, createdAt: '2026-11-04T00:00:00Z' },
+      { id: 'f4', kind: 'dialogue', author: 'writer', text: 'Empty.', source: '', label: '', about: '', open: true, dumpId: 'd1', attachedTo: 'gone', clusterId: null, createdAt: '2026-11-05T00:00:00Z', speaker: 'c1' },
+    ],
+    world: [{ id: 'w1', kind: 'rule', title: 'The tide', text: 'Twice a day.', label: '', source: 'BADGE_SUMMARY', quote: 'PRIVATE_QUOTE', touches: [{ id: 'e1', type: 'event', role: 'setting' }, { id: 'gone', type: 'event', role: 'setting' }], establishedIn: ['e1', 'gone'], createdAt: '2026-11-06T00:00:00Z' }],
+    labelSet: { dimension: 'Label', labels: [{ id: 'lab_1', name: 'Red', color: '#be123c' }] },
+    paintSet: 'main',
   };
 }
 const TEXTS = [
@@ -81,6 +93,62 @@ describe('blocksFromHtmlText — o leitor de HTML do servidor', () => {
   });
 });
 
+/** Os layouts salvos do dono: os do corkboard pelo id, os do Sandbox com `sandbox#`. */
+const SAVED = {
+  e2: { x: 980.4, y: 150 }, c3: { x: 60, y: 420 },
+  'sandbox#e1': { x: 10.6, y: 20 }, 'sandbox#size#e1': { x: 400, y: 200 }, 'sandbox#order#e2': { x: 0, y: 0 },
+  'sandbox#webgen': { x: 1, y: 0 }, 'sandbox#web#1#c1': { x: 5, y: 6 }, 'sandbox#focusrel#e1#c1': { x: 40, y: 50 },
+  'sandbox#group:h1': { x: 700, y: 80 }, 'sandbox#w1': { x: 900, y: 90 },
+  'sandbox#gone': { x: 1, y: 1 }, 'sandbox#weave': { x: 24, y: 0 }, 'sandbox#dump:d1': { x: 3, y: 3 },
+};
+
+describe('buildSharedSandbox — o board do Sandbox no retrato', () => {
+  const sb = buildSharedSandbox(story(), { stored: SAVED, boardWidth: 1400 });
+
+  it('leva as cartas vivas e aceitas (cena, beat, personagem, local), todas lidas como parked, só com os campos que o board desenha', () => {
+    expect(sb.entities.map((e) => e.id).sort()).toEqual(['back', 'c1', 'c2', 'c3', 'e1', 'e2', 'e3', 'e4', 'e5', 'l1', 'parked', 's1', 's2', 's3'].sort());
+    for (const e of sb.entities) expect(e.state).toBe('parked');
+    const e1 = sb.entities.find((e) => e.id === 'e1')!;
+    expect(e1).toEqual({ id: 'e1', type: 'event', state: 'parked', working_title: 'Empty crate', summary: 'Voss finds nothing.', int_ext: 'INT', sub_events: [{ slugline: 'The crowbar', description: 'Nail by nail.' }] });
+    expect(JSON.stringify(sb.entities)).not.toMatch(/PRIVATE|Deleted|Staged|relationship|r1/);
+  });
+
+  it('stickies: os abertos do roteirista, sem a frase do braindump; o do Peer e o fechado ficam; pendurado em carta apagada vira solto', () => {
+    expect(sb.fragments.map((f) => f.id)).toEqual(['f1', 'f2', 'f4']);
+    const f1 = sb.fragments[0];
+    expect(f1).toMatchObject({ kind: 'idea', text: 'The chalk marks are wiped.', source: '', dumpId: '', clusterId: 'h1', open: true });
+    expect(sb.fragments[1]).toMatchObject({ attachedTo: 'c1', label: 'mood', color: 'pink', author: 'writer' });
+    expect(sb.fragments[2]).toMatchObject({ attachedTo: null, speaker: 'c1' });
+  });
+
+  it('mundo: a entrada, sem o resumo do badge nem a citação; toca só o que está no retrato', () => {
+    expect(sb.world).toEqual([{ id: 'w1', kind: 'rule', title: 'The tide', text: 'Twice a day.', label: '', source: '', touches: [{ id: 'e1', type: 'event', role: 'setting' }], establishedIn: ['e1'], createdAt: '2026-11-06T00:00:00Z' }]);
+  });
+
+  it('arestas só entre quem está no retrato, e sem citações; conjuntos de cor passam', () => {
+    expect(sb.edges.precedes).toEqual([{ from: 'e1', to: 'e2' }, { from: 'e3', to: 'e4' }]);
+    expect(sb.edges.occurs_in).toEqual([{ from: 'e1', to: 'l1' }]);
+    expect(sb.edges.structural).toEqual([{ from: 'c1', to: 'c2', predicate: 'works_with' }]);
+    expect(sb.labelSet).toEqual({ dimension: 'Label', labels: [{ id: 'lab_1', name: 'Red', color: '#be123c' }] });
+    expect(sb.paintSet).toBe('main');
+  });
+
+  it('posições: só as chaves `sandbox#` de quem está no retrato (e a geração do web), sem o prefixo e arredondadas', () => {
+    expect(sb.positions).toEqual({
+      e1: { x: 11, y: 20 }, 'size#e1': { x: 400, y: 200 }, 'order#e2': { x: 0, y: 0 },
+      webgen: { x: 1, y: 0 }, 'web#1#c1': { x: 5, y: 6 }, 'focusrel#e1#c1': { x: 40, y: 50 }, 'group:h1': { x: 700, y: 80 }, w1: { x: 900, y: 90 },
+    });
+  });
+
+  it('sem layouts, sem posições; um board só de personagens e stickies não é vazio', () => {
+    expect(buildSharedSandbox(story()).positions).toEqual({});
+    const g: ShareGraph = { entities: [ent('c1', 'character', { working_name: 'Voss' })], edges: {} };
+    expect(isEmptySnapshot(buildShareSnapshot('board', g))).toBe(false);
+    expect(isEmptySnapshot(buildShareSnapshot('board', { entities: [ent('l1', 'location', { working_name: 'Pier' })], edges: {} }))).toBe(true);
+    expect(isEmptySnapshot(buildShareSnapshot('board', { entities: [], edges: {} }))).toBe(true);
+  });
+});
+
 describe('backend/share-links/snapshot.mjs — o retrato da Lambda', () => {
   const generated = lambdaBuild.generate();
 
@@ -95,14 +163,17 @@ describe('backend/share-links/snapshot.mjs — o retrato da Lambda', () => {
     // eslint-disable-next-line no-new-func
     new Function('module', 'exports', cjs)(mod, mod.exports);
 
-    const layout = { stored: { e2: { x: 980.4, y: 150 }, c3: { x: 60, y: 420 } }, boardWidth: 1400 };
+    const layout = { stored: SAVED, boardWidth: 1400 };
     for (const scope of ['board', 'both', 'script'] as const) {
       const fromApp = buildShareSnapshot(scope, story(), TEXTS, scope === 'script' ? undefined : layout);
       const fromLambda = mod.exports.buildShareSnapshot(scope, story(), TEXTS, scope === 'script' ? undefined : layout);
       expect(JSON.stringify(fromLambda)).toBe(JSON.stringify(fromApp));
     }
     const both = JSON.stringify(mod.exports.buildShareSnapshot('both', story(), TEXTS, layout));
-    expect(both).not.toMatch(/PRIVATE|Deleted|Parked|Staged|Backstory/);
+    expect(both).not.toMatch(/PRIVATE|Deleted|Staged|DUMP_SENTENCE|PEER_QUESTION|RESOLVED_STICKY|BADGE_SUMMARY/);
     expect(both).toContain('"x":980,"y":150'); // o card movido está onde o dono o deixou
+    // O Sandbox vai junto, com a carta onde o roteirista a deixou lá.
+    expect(both).toContain('"sandbox":');
+    expect(both).toContain('"e1":{"x":11,"y":20}');
   });
 });

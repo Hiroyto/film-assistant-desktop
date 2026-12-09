@@ -203,6 +203,15 @@ npm run share:lambda
 
 e publique a função de novo com o `snapshot.mjs` novo, em dev e em prod.
 
+**26/nov/2026 — o link mostra o Sandbox.** Desde o board unificado da web o Sandbox
+é o board da história, e o retrato ganhou a seção `board.sandbox` (cartas, stickies,
+mundo, arestas e posições `sandbox#`, aparados em `shareSnapshot.ts`). Dois ajustes
+no `index.mjs` acompanham: a leitura de `list-project-entities` pede
+`includeParked: true` (sem isso o servidor deixa as cartas "parked" de fora e um link
+ao vivo sai vazio) e passa `fragments`, `world` e os conjuntos de cor ao construtor.
+Publicar os DOIS arquivos de novo (`index.mjs` e `snapshot.mjs`). Links de retrato
+criados antes continuam abrindo, no palco do corkboard.
+
 ## Dev e prod
 
 Como as outras Lambdas, são dois ambientes: um bucket e uma função (ou um alias

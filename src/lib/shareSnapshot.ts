@@ -10,13 +10,22 @@
 //     as três funções de `corkboard/connectors` e tipos.
 //
 // O retrato leva só o que o preview mostra (título, resumo, elenco, local,
-// posições, texto do roteiro) e deixa de fora o que é ferramenta do roteirista
-// (perguntas do Peer, tensões abertas, citações de evidência, notas) e o que
-// não está na história (lixeira, sandbox, cartas ainda não aceitas, backstory).
-// No link ao vivo esse filtro É a fronteira de privacidade: roda no servidor, e
-// o grafo cru nunca chega ao navegador de quem abre o link.
+// posições, stickies, texto do roteiro) e deixa de fora o que é ferramenta do
+// roteirista (perguntas do Peer, tensões abertas, citações de evidência, a frase
+// do braindump de onde um sticky veio) e o que não está na história (lixeira,
+// cartas ainda não aceitas). No link ao vivo esse filtro É a fronteira de
+// privacidade: roda no servidor, e o grafo cru nunca chega ao navegador de quem
+// abre o link.
+//
+// O BOARD É O SANDBOX (web, 13–14/nov/2026; aqui desde 26/nov/2026): toda
+// história abre no Sandbox e é "merged": cada carta viva está nele, lida como
+// `parked`. O retrato segue isso: `parked` não exclui mais nada, e o board leva
+// uma seção `sandbox` com o que a página do Sandbox desenha (cartas, stickies,
+// mundo, arestas, posições `sandbox#`). As seções em ordem contada, o elenco e
+// os locais continuam: o roteiro usa a ordem, e um link antigo abre no palco do
+// corkboard (`canvas`) como antes.
 import { computeAutoLayout, orderSpineUnits, toldOrderEvents } from '../components/Freeform/corkboard/connectors';
-import type { ProjectEdges, ProjectEntity } from './freeformApi';
+import type { LabelSet, ProjectEdges, ProjectEntity, SandboxFragment, StorySet, WorldEntry } from './freeformApi';
 
 export type ShareScope = 'board' | 'script' | 'both';
 
@@ -54,11 +63,31 @@ export interface SharedCanvas {
 export interface BoardLayoutInput { stored?: Record<string, { x: number; y: number }>; boardWidth?: number }
 /** Uma sequência com as suas cenas, ou um trecho de cenas soltas (`title` vazio). */
 export interface SharedSection { id: string; title: string; summary?: string; scenes: SharedScene[] }
+/** O board do Sandbox como o roteirista o vê: o que `pages/app/freeform-sandbox`
+ *  monta da leitura da história, APARADO. As cartas (cenas, beats, personagens;
+ *  e os locais, que o card aberto cita), cada uma só com os campos que o board
+ *  desenha e marcada `parked` (no board unificado é assim que o Sandbox lê todas);
+ *  os stickies do roteirista (sem a frase do braindump de onde vieram); as
+ *  entradas de mundo; as arestas entre eles; e as posições que ele guardou
+ *  (`sandbox#…` em CardLayouts, sem o prefixo: a posição, `size#`, `order#`,
+ *  `web#`, `focusrel#`). A página do link monta os itens com o mesmo código do
+ *  Sandbox (stageItemsFrom, defaultLayout). Links de antes de 26/nov não têm. */
+export interface SharedSandbox {
+  entities: ProjectEntity[];
+  edges: Partial<ProjectEdges>;
+  fragments: SandboxFragment[];
+  world: WorldEntry[];
+  positions: Record<string, { x: number; y: number }>;
+  labelSet?: LabelSet;
+  labelSets?: StorySet[];
+  paintSet?: string;
+}
 export interface SharedBoard {
   sections: SharedSection[];
   characters: Array<{ id?: string; name: string; description: string; scenes: number }>;
   locations: Array<{ name: string; description: string }>;
   canvas?: SharedCanvas;
+  sandbox?: SharedSandbox;
 }
 export interface SharedBlock { type: string; text: string }
 /** As páginas de uma cena. `number` é o SC da cena na ordem contada (o mesmo do
@@ -68,7 +97,17 @@ export interface SharedScriptScene { id: string; title: string; blocks: SharedBl
 export interface SharedScript { scenes: SharedScriptScene[] }
 export interface SharedSnapshot { v: 1; board?: SharedBoard; script?: SharedScript }
 
-export type ShareGraph = { entities: ProjectEntity[]; edges?: Partial<ProjectEdges> | null };
+/** A leitura da história (list-project-entities), inteira ou só o que importa:
+ *  o grafo; e, para o Sandbox, os stickies, o mundo e os conjuntos de cor. */
+export type ShareGraph = {
+  entities: ProjectEntity[];
+  edges?: Partial<ProjectEdges> | null;
+  fragments?: SandboxFragment[] | null;
+  world?: WorldEntry[] | null;
+  labelSet?: LabelSet | null;
+  labelSets?: StorySet[] | null;
+  paintSet?: string | null;
+};
 export type ShareSceneText = { eventId: string; html: string };
 /** Como o HTML salvo de uma cena vira blocos tipados. */
 export type BlockParser = (html: string) => SharedBlock[];
@@ -82,10 +121,10 @@ const beatsOf = (e: ProjectEntity): string[] =>
     .map((b) => [b?.slugline, b?.description].map((x) => String(x ?? '').trim()).filter(Boolean).join(': '))
     .filter(Boolean)
     .slice(0, 12);
-/** No board do roteirista: viva, aceita na história (não `staged`) e fora da
- *  sandbox (cartas estacionadas não estão na história). A régua do `aliveEntities`
- *  do corkboard. */
-const onBoard = (e: ProjectEntity): boolean => !e.deleted_at && e.staged !== '1' && e.state !== 'parked';
+/** No board do roteirista: viva e aceita na história (não `staged`). Desde o
+ *  board unificado (2026-11) `parked` não exclui: o Sandbox é o board, e nele
+ *  toda carta é lida como `parked`. */
+const onBoard = (e: ProjectEntity): boolean => !e.deleted_at && e.staged !== '1';
 /** Cena contada: no board e não é backstory (a mesma régua da página de roteiro). */
 const isTold = (e: ProjectEntity): boolean => e.type === 'event' && onBoard(e) && e.narrative_status !== 'backstory';
 
@@ -197,8 +236,97 @@ function buildCanvas(graph: ShareGraph, sections: SharedSection[], layout: Board
   return { cards, thread, boxes, involves, bonds };
 }
 
-/** O board como preview: seções em ordem de história, elenco e locais; com
- *  `layout`, também o palco (`canvas`). Pura. */
+// ---- O Sandbox ---------------------------------------------------------------
+/** Os campos de uma carta que o board do Sandbox desenha ou o card aberto mostra.
+ *  Tudo o mais (citações de evidência, tensões abertas, traços, estado da
+ *  plateia…) fica de fora. */
+const SANDBOX_CARD_FIELDS = [
+  'working_title', 'working_name', 'summary', 'description', 'int_ext', 'narrative_status', 'sub_events',
+  'card_color', 'color', 'set_colors', 'storyline_label', 'created_at', 'parked_at', 'seq_order', 'template', 'beat_done',
+] as const;
+/** O que vai de um sticky: o texto e como ele está no board. `source` (a frase
+ *  do braindump), `dumpId` (o token do dump) e `fromAnswer` não vão. */
+const SANDBOX_STICKY_FIELDS = ['kind', 'text', 'label', 'about', 'worldKind', 'factKind', 'color', 'near', 'template', 'createdAt'] as const;
+const SANDBOX_CARD_TYPES = new Set(['event', 'sequence', 'character', 'location']);
+const SANDBOX_STICKY_KINDS = new Set(['idea', 'note', 'dialogue', 'story']);
+const SANDBOX_PREFIX = 'sandbox#';
+const round = (p: { x: number; y: number }): { x: number; y: number } => ({ x: Math.round(p.x), y: Math.round(p.y) });
+
+/** O board do Sandbox, aparado para o link (ver `SharedSandbox`). Pura. */
+export function buildSharedSandbox(graph: ShareGraph, layout?: BoardLayoutInput): SharedSandbox {
+  const seen = new Set<string>();
+  const entities: ProjectEntity[] = [];
+  for (const e of graph.entities ?? []) {
+    if (!onBoard(e) || !SANDBOX_CARD_TYPES.has(e.type) || seen.has(e.id)) continue;
+    seen.add(e.id);
+    const out: ProjectEntity = { id: e.id, type: e.type, state: 'parked' };
+    for (const k of SANDBOX_CARD_FIELDS) if (e[k] !== undefined && e[k] !== null && e[k] !== '') out[k] = e[k];
+    entities.push(out);
+  }
+  const ids = new Set(seen);
+  const fragments: SandboxFragment[] = [];
+  for (const f of graph.fragments ?? []) {
+    if (!f || !f.open || f.author === 'peer' || !SANDBOX_STICKY_KINDS.has(String(f.kind)) || !f.id || ids.has(f.id)) continue;
+    ids.add(f.id);
+    const out: SandboxFragment = {
+      id: f.id, kind: f.kind, author: f.author === 'writer' ? 'writer' : 'extractor', text: String(f.text ?? ''), source: '', label: String(f.label ?? ''), about: String(f.about ?? ''),
+      open: true, dumpId: '', attachedTo: f.attachedTo && seen.has(f.attachedTo) ? f.attachedTo : null, clusterId: f.clusterId || null, createdAt: String(f.createdAt ?? ''),
+    };
+    if (f.speaker && seen.has(f.speaker)) out.speaker = f.speaker;
+    const from = f as unknown as Record<string, unknown>;
+    const into = out as unknown as Record<string, unknown>;
+    for (const k of SANDBOX_STICKY_FIELDS) { const v = from[k]; if (v !== undefined && v !== null && v !== '') into[k] = v; }
+    fragments.push(out);
+    if (out.clusterId) ids.add(`group:${out.clusterId}`);
+  }
+  const world: WorldEntry[] = [];
+  for (const w of graph.world ?? []) {
+    if (!w || !w.id || ids.has(w.id)) continue;
+    ids.add(w.id);
+    world.push({
+      id: w.id, kind: w.kind, title: String(w.title ?? ''), text: String(w.text ?? ''), label: String(w.label ?? ''), source: '',
+      touches: (w.touches ?? []).filter((t) => t && seen.has(t.id)).map((t) => ({ id: t.id, type: t.type, role: t.role })),
+      establishedIn: (w.establishedIn ?? []).filter((id) => seen.has(id)), createdAt: String(w.createdAt ?? ''),
+      ...(w.template ? { template: true } : {}), ...(w.near ? { near: w.near } : {}),
+    });
+  }
+  // Stickies pendurados em algo que não foi: soltos.
+  for (const f of fragments) if (f.attachedTo && !ids.has(f.attachedTo)) f.attachedTo = null;
+
+  const g = graph.edges ?? {};
+  const both = <T extends { from: string; to: string }>(list?: T[] | null): T[] => (list ?? []).filter((x) => x && seen.has(x.from) && seen.has(x.to));
+  const pair = (x: { from: string; to: string }): { from: string; to: string } => ({ from: x.from, to: x.to });
+  const edges: Partial<ProjectEdges> = {
+    precedes: both(g.precedes).map(pair),
+    contains: both(g.contains).map(pair),
+    sequence_precedes: both(g.sequence_precedes).map(pair),
+    cross_precedes: both(g.cross_precedes).map(pair),
+    involves: both(g.involves).map(pair),
+    occurs_in: both(g.occurs_in).map(pair),
+    mentions: both(g.mentions).map(pair),
+    structural: both(g.structural).map((x) => ({ from: x.from, to: x.to, predicate: String(x.predicate ?? ''), ...(x.inverse_predicate ? { inverse_predicate: x.inverse_predicate } : {}) })),
+  };
+
+  // As posições do Sandbox: `sandbox#<chave>`, só as de quem está no retrato (a
+  // chave termina no id do item) e a geração do web dos personagens.
+  const positions: Record<string, { x: number; y: number }> = {};
+  for (const [key, p] of Object.entries(layout?.stored ?? {})) {
+    if (!key.startsWith(SANDBOX_PREFIX) || !p || !Number.isFinite(p.x) || !Number.isFinite(p.y)) continue;
+    const k = key.slice(SANDBOX_PREFIX.length);
+    const last = k.slice(k.lastIndexOf('#') + 1);
+    if (k === 'webgen' || ids.has(last)) positions[k] = round(p);
+  }
+
+  return {
+    entities, edges, fragments, world, positions,
+    ...(graph.labelSet ? { labelSet: graph.labelSet } : {}),
+    ...(Array.isArray(graph.labelSets) && graph.labelSets.length ? { labelSets: graph.labelSets } : {}),
+    ...(graph.paintSet ? { paintSet: graph.paintSet } : {}),
+  };
+}
+
+/** O board como preview: seções em ordem de história, elenco e locais, o
+ *  Sandbox; com `layout`, também o palco do corkboard (`canvas`). Pura. */
 export function buildSharedBoard(graph: ShareGraph, layout?: BoardLayoutInput): SharedBoard {
   const { entities, precedes, contains, sequencePrecedes, crossPrecedes } = spineInputs(graph);
   const byId = new Map(entities.map((e) => [e.id, e]));
@@ -256,7 +384,7 @@ export function buildSharedBoard(graph: ShareGraph, layout?: BoardLayoutInput): 
     .map((e) => ({ name: nameOf(e), description: textOf(e) }))
     .sort((a, b) => a.name.localeCompare(b.name));
   const shown = sections.filter((s) => s.title || s.scenes.length);
-  return { sections: shown, characters, locations, ...(layout ? { canvas: buildCanvas(graph, shown, layout) } : {}) };
+  return { sections: shown, characters, locations, ...(layout ? { canvas: buildCanvas(graph, shown, layout) } : {}), sandbox: buildSharedSandbox(graph, layout) };
 }
 
 /** O roteiro como preview: as páginas de cada cena em ordem de história, e por
@@ -295,9 +423,11 @@ export function buildShareSnapshot(
   };
 }
 
-/** Um retrato sem nada para mostrar (board sem cenas, roteiro sem páginas). */
+/** Um retrato sem nada para mostrar (board sem cenas nem nada no Sandbox, roteiro sem páginas). */
 export function isEmptySnapshot(snapshot: SharedSnapshot): boolean {
-  const boardEmpty = !snapshot.board || snapshot.board.sections.every((s) => s.scenes.length === 0);
+  const sb = snapshot.board?.sandbox;
+  const sandboxEmpty = !sb || (sb.entities.every((e) => e.type === 'location') && !sb.fragments.length && !sb.world.length);
+  const boardEmpty = !snapshot.board || (snapshot.board.sections.every((s) => s.scenes.length === 0) && sandboxEmpty);
   const scriptEmpty = !snapshot.script || snapshot.script.scenes.length === 0;
   return boardEmpty && scriptEmpty;
 }

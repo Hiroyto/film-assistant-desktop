@@ -13,7 +13,8 @@ import type { ProjectEdges, ProjectEntity } from './freeformApi';
 const ent = (id: string, type: ProjectEntity['type'], over: Partial<ProjectEntity> = {}): ProjectEntity => ({ id, type, ...over });
 const p = (type: string, text: string): string => `<p data-line-type="${type}">${text}</p>`;
 
-/** e1 solta → sequência s1 { e2, e3 }. Mais: uma cena no Trash, uma na sandbox, um backstory. */
+/** e1 solta → sequência s1 { e2, e3 }. Mais: uma cena no Trash, uma `parked` (desde o board
+ *  unificado ela ESTÁ no board: o Sandbox é o board), um backstory. */
 function graph() {
   const entities: ProjectEntity[] = [
     ent('e3', 'event', { working_title: 'The chase', summary: 'Nina runs.', card_color: '#8bbf7a' }),
@@ -44,6 +45,7 @@ describe('buildSharedBoard', () => {
     expect(board.sections.map((s) => [s.title, s.scenes.map((x) => `${x.number}:${x.title}`)])).toEqual([
       ['', ['1:Empty crate']],
       ['Act II', ['2:The pier', '3:The chase']],
+      ['', ['4:Parked scene']],
     ]);
     expect(board.sections[1].summary).toBe('The net closes.');
   });
@@ -58,9 +60,15 @@ describe('buildSharedBoard', () => {
     expect(JSON.stringify(board)).not.toMatch(/secret quote|open_dimensions|why_it_matters/);
   });
 
-  it('fora: Trash, sandbox (parked), backstory e personagens apagados', () => {
-    const text = JSON.stringify(buildSharedBoard(graph()));
-    expect(text).not.toMatch(/Deleted scene|Parked scene|Years ago|Ghost/);
+  it('fora: Trash, backstory e personagens apagados; uma carta parked está no board (o Sandbox é o board)', () => {
+    const { sandbox, ...told } = buildSharedBoard(graph());
+    const text = JSON.stringify(told);
+    expect(text).not.toMatch(/Deleted scene|Years ago|Ghost/);
+    expect(text).toMatch(/Parked scene/);
+    // O Sandbox mostra a cena de backstory também (a página dele não a filtra); o lixo e o apagado, não.
+    const sb = JSON.stringify(sandbox);
+    expect(sb).toMatch(/Years ago/);
+    expect(sb).not.toMatch(/Deleted scene|Ghost/);
   });
 
   it('elenco ordenado por presença em cena; locais em ordem alfabética', () => {
@@ -73,7 +81,10 @@ describe('buildSharedBoard', () => {
   });
 
   it('grafo vazio ou sem arestas não quebra', () => {
-    expect(buildSharedBoard({ entities: [] })).toEqual({ sections: [], characters: [], locations: [] });
+    const empty = buildSharedBoard({ entities: [] });
+    expect(empty).toMatchObject({ sections: [], characters: [], locations: [] });
+    expect(empty.sandbox).toMatchObject({ entities: [], fragments: [], world: [], positions: {} });
+    expect(empty.canvas).toBeUndefined();
     expect(buildSharedBoard({ entities: [ent('e1', 'event', { working_title: 'Only' })], edges: null }).sections[0].scenes[0].title).toBe('Only');
   });
 });
@@ -104,7 +115,7 @@ describe('buildSharedBoard com layout — o palco (canvas)', () => {
     const at = (id: string) => canvas.cards.find((c) => c.id === id);
     expect(at('e2')).toEqual({ id: 'e2', kind: 'scene', x: 980, y: 150 });
     expect(canvas.cards.map((c) => `${c.kind}:${c.id}`).sort()).toEqual(
-      ['character:c1', 'character:c2', 'scene:e1', 'scene:e2', 'scene:e3', 'sequence:s2'],
+      ['character:c1', 'character:c2', 'scene:e1', 'scene:e2', 'scene:e3', 'scene:parked', 'sequence:s2'],
     );
     for (const c of canvas.cards) expect(Number.isFinite(c.x) && Number.isFinite(c.y)).toBe(true);
     // O auto-layout empilha a espinha em ordem de história.
@@ -123,10 +134,13 @@ describe('buildSharedBoard com layout — o palco (canvas)', () => {
     expect(canvas.bonds).toEqual([{ a: 'c1', b: 'c2', kind: 'works with' }]);
   });
 
-  it('fora do palco: Trash, sandbox, staged, backstory e personagem apagado', () => {
+  it('fora do palco: Trash, staged, backstory e personagem apagado (a carta parked está nele)', () => {
     const ids = stage().cards.map((c) => c.id);
-    for (const gone of ['gone', 'parked', 'staged', 'back', 'c3']) expect(ids).not.toContain(gone);
-    expect(JSON.stringify(buildSharedBoard(fuller(), {}))).not.toMatch(/Staged scene|Deleted scene|Parked scene|Years ago|Ghost/);
+    for (const gone of ['gone', 'staged', 'back', 'c3']) expect(ids).not.toContain(gone);
+    expect(ids).toContain('parked');
+    const { sandbox, ...told } = buildSharedBoard(fuller(), {});
+    expect(JSON.stringify(told)).not.toMatch(/Staged scene|Deleted scene|Years ago|Ghost/);
+    expect(JSON.stringify(sandbox)).not.toMatch(/Staged scene|Deleted scene|Ghost/);
   });
 
   it('a cena leva INT/EXT e os sub-eventos, para o card aberto', () => {

@@ -6,9 +6,12 @@
 // pública; se o serviço exigir login (REQUIRE_LOGIN), a página pede o sign-in.
 //
 // O que se vê é o que o app mostra ao roteirista, sem as ferramentas:
-//   Board   o palco do corkboard (components/Share/SharedBoardCanvas): Master,
-//           com os cards onde ele os deixou, ou Beats, as cenas em ordem. Dá
-//           para arrumar os dois; a arrumação fica só no navegador de quem a fez.
+//   Board   o Sandbox (components/Share/SharedSandbox), o board da história
+//           desde 26/nov/2026: as cartas onde ele as deixou, os beats, os
+//           stickies, e as vistas do próprio Sandbox (Scenes com Grid/Columns/
+//           Timeline, Characters, World). Um link de antes disso traz só o palco
+//           do corkboard (SharedBoardCanvas): Master, ou Beats, as cenas em
+//           ordem. Dá para arrumar; a arrumação fica só no navegador de quem a fez.
 //   Script  o roteiro em folhas, paginado como no editor, com o painel de
 //           navegação à esquerda (SharedScriptPages).
 // O tema claro/escuro é o mesmo do board (`ff-theme`), com o mesmo botão.
@@ -22,8 +25,16 @@ import { Link, useParams } from 'react-router-dom';
 import { fetchAuthSession } from 'aws-amplify/auth';
 import { MoonIcon, SunIcon, THEME_STORE_KEY, storedTheme, type ThemeMode } from '../../components/Freeform/corkboard/theme';
 import { SharedBeats, SharedBoardCanvas } from '../../components/Share/SharedBoardCanvas';
+import { SharedSandbox } from '../../components/Share/SharedSandbox';
 import { SharedScriptPages } from '../../components/Share/SharedScriptPages';
 import { SharedStoryError, fetchSharedStory, type SharedStory as SharedStoryData } from '../../lib/shareLinks';
+import { isDesktop, openExternal } from '../../lib/ipcClient';
+import FaLogo from '../../assets/images/fa-logo-nav.png';
+import FaLogoBlack from '../../assets/images/lockup_FilmAssistant_black.png';
+
+/** Where the logo in the header goes: the product's site. A visitor on the
+ *  web is already there; in the desktop app it opens in the browser. */
+const SITE_URL = 'https://filmassistant.io';
 
 type View =
   | { status: 'loading' }
@@ -181,16 +192,45 @@ export default function SharedStory(): JSX.Element {
       data-theme={theme}
       style={{ minHeight: FULL_H, height: fill ? FULL_H : undefined, display: 'flex', flexDirection: 'column', color: c.ink, fontFamily: FONT, ...stageWash(dark) }}
     >
+      {/* O cabeçalho (2026-12-05): a faixa ocupa toda a largura — o fundo e a
+          linha laranja vão de ponta a ponta — e o conteúdo fica num wrapper
+          centralizado de 1400px com 2rem nas laterais: a mesma margem esquerda
+          da Home (.header-wrapper). A linha laranja embaixo é o header::after da
+          Home (gradiente #ff6b35→#ff8c42, 2px, opacity 0.6). */}
       <div
         style={{
-          position: 'sticky', top: 0, zIndex: 150, display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap', flexShrink: 0,
-          padding: '10px clamp(12px, 3vw, 20px)', background: c.panel, borderBottom: `1px solid ${c.hair}`, backdropFilter: 'blur(8px)',
+          position: 'sticky', top: 0, zIndex: 150, flexShrink: 0,
+          background: c.panel, borderBottom: `1px solid ${c.hair}`, backdropFilter: 'blur(8px)',
         }}
       >
-        <span style={{ fontWeight: 800, letterSpacing: 0.2, color: c.accent }}>FilmAssistant</span>
-        {header}
-        {header ? null : <span style={{ flex: 1 }} />}
-        {themeToggle}
+        <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap', maxWidth: 1400, margin: '0 auto', padding: '10px 2rem' }}>
+          {/* THE LOGO (2026-12-01): the lockup, as a link to the site. One file
+              per theme (2026-12-04): on the dark theme the nav logo the home page
+              wears, whose wordmark is white; on the light theme the black lockup,
+              straight on the light header, no pill. */}
+          <a
+            href={SITE_URL}
+            title="FilmAssistant"
+            data-testid="shared-logo"
+            onClick={(e) => { if (isDesktop()) { e.preventDefault(); void openExternal(SITE_URL); } }}
+            style={{ display: 'inline-flex', alignItems: 'center', flexShrink: 0, lineHeight: 0 }}
+          >
+            {/* Same height as the home page's nav logo (.header-logo = 55px), so
+                the two read at the same size (2026-12-02). */}
+            <img src={dark ? FaLogo : FaLogoBlack} alt="FilmAssistant" style={{ display: 'block', height: 55, width: 'auto' }} />
+          </a>
+          {header}
+          {header ? null : <span style={{ flex: 1 }} />}
+          {themeToggle}
+        </div>
+        {/* Accent line at bottom — o header::after laranja da Home. */}
+        <div
+          aria-hidden
+          style={{
+            position: 'absolute', left: 0, right: 0, bottom: 0, height: 2, pointerEvents: 'none',
+            background: 'linear-gradient(90deg, transparent 0%, #ff6b35 20%, #ff8c42 50%, #ff6b35 80%, transparent 100%)', opacity: 0.6,
+          }}
+        />
       </div>
       {children}
     </div>
@@ -229,7 +269,9 @@ export default function SharedStory(): JSX.Element {
   const { board, script } = story.snapshot;
   const both = !!board && !!script;
   const onBoard = tab === 'board' && !!board;
-  const master = onBoard && boardView === 'master';
+  // Um link novo traz o Sandbox; um antigo, só o palco do corkboard (Master/Beats).
+  const sandbox = board?.sandbox;
+  const master = onBoard && !sandbox && boardView === 'master';
   // O que o visitante arruma neste link fica no navegador dele, por link.
   const memory = (what: string): string => `ff-share-${what}:${story.token}`;
   const asOf = sharedOn(story.createdAt);
@@ -258,19 +300,25 @@ export default function SharedStory(): JSX.Element {
 
   return shell(
     <>
-      {onBoard && board ? (
+      {onBoard && board && sandbox ? (
+        // O board do Sandbox ocupa a tela: as vistas dele ficam na linha de cima
+        // (dentro do componente), o palco rola abaixo.
+        <main data-testid="shared-board" style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', padding: '10px clamp(8px, 2vw, 14px) 12px' }}>
+          <SharedSandbox sandbox={sandbox} dark={dark} memoryKey={memory('sandbox')} note={note} />
+        </main>
+      ) : onBoard && board ? (
         <main
           data-testid="shared-board"
           style={master ? { flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', padding: '10px clamp(8px, 2vw, 14px) 12px' } : page}
         >
           {/* As vistas do board, com os nomes do original. */}
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: master ? 10 : 18, maxWidth: master ? undefined : 1180, marginInline: master ? undefined : 'auto', width: '100%' }}>
-            <div role="group" aria-label="Board view" style={{ display: 'flex', gap: 6 }}>
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr auto 1fr', alignItems: 'center', gap: 8, marginBottom: master ? 10 : 18, maxWidth: master ? undefined : 1180, marginInline: master ? undefined : 'auto', width: '100%' }}>
+            <div style={{ justifySelf: 'start', minWidth: 0 }} />
+            <div role="group" aria-label="Board view" style={{ display: 'flex', gap: 6, justifySelf: 'center' }}>
               {viewBtn('master', 'Master', 'The board as the writer arranged it')}
               {viewBtn('beats', 'Beats', 'Every scene as a card, in story order')}
             </div>
-            <span style={{ flex: 1 }} />
-            {note}
+            <div style={{ justifySelf: 'end', minWidth: 0 }}>{note}</div>
           </div>
           {master
             ? <SharedBoardCanvas board={board} dark={dark} memoryKey={memory('stage')} />
@@ -305,6 +353,6 @@ export default function SharedStory(): JSX.Element {
       <span style={{ flex: 1 }} />
       {both ? <div role="tablist" aria-label="What to read" style={{ display: 'flex', gap: 6 }}>{tabBtn('board', 'Board')}{tabBtn('script', 'Script')}</div> : null}
     </>,
-    master || (tab === 'script' && !!script),
+    (onBoard && !!sandbox) || master || (tab === 'script' && !!script),
   );
 }

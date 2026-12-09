@@ -2,6 +2,7 @@
 // A página de um link compartilhado: mostra só o que o escopo trouxe, sem nada
 // editável, e explica quando o link não abre. `craco test`.
 jest.mock('aws-amplify/auth', () => ({ fetchAuthSession: jest.fn() }));
+jest.mock('../../lib/ipcClient', () => ({ isDesktop: jest.fn(() => false), openExternal: jest.fn(async () => undefined) }));
 jest.mock('../../lib/shareLinks', () => ({
   ...jest.requireActual('../../lib/shareLinks'),
   fetchSharedStory: jest.fn(),
@@ -12,6 +13,7 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { fetchAuthSession } from 'aws-amplify/auth';
 import { SharedStoryError, fetchSharedStory } from '../../lib/shareLinks';
+import { isDesktop, openExternal } from '../../lib/ipcClient';
 import SharedStory from './shared-story';
 
 const BOARD = {
@@ -267,5 +269,104 @@ describe('SharedStory (/share/:token)', () => {
     fireEvent.click(await screen.findByText('Try again'));
     expect(await screen.findByTestId('shared-board')).toBeInTheDocument();
     expect(fetchSharedStory).toHaveBeenCalledTimes(2);
+  });
+});
+
+/* eslint-disable testing-library/no-node-access -- o board do Sandbox é lido pelos seus data-attributes, como no teste dele */
+describe('board do Sandbox (links de 26/nov/2026 em diante)', () => {
+  const SANDBOX = {
+    entities: [
+      { id: 'e1', type: 'event', state: 'parked', working_title: 'Empty crate', summary: 'Voss finds nothing.' },
+      { id: 'e2', type: 'event', state: 'parked', working_title: 'The pier' },
+      { id: 's1', type: 'sequence', state: 'parked', working_title: 'Act II' },
+      { id: 'c1', type: 'character', state: 'parked', working_name: 'Voss', description: 'A tired detective.' },
+    ],
+    edges: { precedes: [{ from: 'e1', to: 'e2' }], contains: [{ from: 's1', to: 'e2' }], involves: [{ from: 'e1', to: 'c1' }] },
+    fragments: [{ id: 'f1', kind: 'idea', author: 'extractor', text: 'The chalk marks are wiped.', source: '', label: '', about: '', open: true, dumpId: '', attachedTo: null, clusterId: null, createdAt: '2026-11-01T00:00:00Z' }],
+    world: [],
+    positions: { e1: { x: 100, y: 120 } },
+  };
+  const views = () => Array.from(document.querySelectorAll('[data-view-switcher] [data-view]')).map((b) => b.getAttribute('data-view'));
+
+  it('abre no board do Sandbox, com as vistas dele no lugar de Master/Beats; os cards estão onde o roteirista os deixou e nada é campo', async () => {
+    (fetchSharedStory as jest.Mock).mockResolvedValue(story({ board: { ...BOARD, sandbox: SANDBOX }, script: SCRIPT }));
+    show();
+    expect(await screen.findByTestId('shared-sandbox')).toBeInTheDocument();
+    expect(views()).toEqual(['board', 'scenes', 'characters', 'world']);
+    expect(screen.queryByRole('group', { name: 'Board view' })).toBeNull();
+    expect(screen.getAllByText(/Empty crate/).length).toBeGreaterThan(0);
+    expect(screen.getAllByText(/Act II/).length).toBeGreaterThan(0);
+    expect(screen.getByText('The chalk marks are wiped.')).toBeInTheDocument();
+    expect((document.querySelector('[data-stage-item="e1"]') as HTMLElement).style.transform).toContain('translate(100px, 120px)');
+    expect(document.querySelectorAll('input, textarea, [contenteditable]').length).toBe(0);
+    // O roteiro continua a um clique, e volta.
+    fireEvent.click(screen.getByRole('tab', { name: 'Script' }));
+    expect(screen.getByText('INT. WAREHOUSE - NIGHT')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('tab', { name: 'Board' }));
+    expect(screen.getByTestId('shared-sandbox')).toBeInTheDocument();
+  });
+
+  it('o que o visitante arrasta fica guardado por link; "Reset cards" devolve', async () => {
+    (fetchSharedStory as jest.Mock).mockResolvedValue(story({ board: { ...BOARD, sandbox: SANDBOX } }, 'board'));
+    show();
+    await screen.findByTestId('shared-sandbox');
+    const card = document.querySelector('[data-stage-item="e2"]') as HTMLElement;
+    const pointer = (target: Element | Window, type: string, x: number, y: number) =>
+      act(() => { target.dispatchEvent(new MouseEvent(type, { bubbles: true, clientX: x, clientY: y, button: 0 })); });
+    pointer(card, 'pointerdown', 300, 300);
+    pointer(card, 'pointermove', 360, 340);
+    pointer(card, 'pointerup', 360, 340);
+    const kept = JSON.parse(localStorage.getItem('ff-share-sandbox:tok') ?? '{}');
+    expect(kept.e2).toBeDefined();
+    fireEvent.click(screen.getByRole('button', { name: 'Reset cards' }));
+    expect(localStorage.getItem('ff-share-sandbox:tok')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Reset cards' })).toBeNull();
+  });
+});
+
+describe('a logo no cabeçalho (01/dez/2026)', () => {
+  it('é a logo da Home, como link para o site; na web é um link comum', async () => {
+    show();
+    await screen.findByRole('heading', { name: 'My Story' });
+    const link = screen.getByTestId('shared-logo');
+    expect(link).toHaveAttribute('href', 'https://filmassistant.io');
+    expect(link.querySelector('img')).toHaveAttribute('alt', 'FilmAssistant');
+    expect(screen.queryByText('FilmAssistant')).toBeNull(); // a palavra saiu; só a imagem
+    fireEvent.click(link);
+    expect(openExternal).not.toHaveBeenCalled();
+  });
+
+  it('no app desktop abre o site no navegador de fora, sem levar a janela do app', async () => {
+    (isDesktop as jest.Mock).mockReturnValue(true);
+    try {
+      show();
+      await screen.findByRole('heading', { name: 'My Story' });
+      const link = screen.getByTestId('shared-logo');
+      const ev = new MouseEvent('click', { bubbles: true, cancelable: true });
+      link.dispatchEvent(ev);
+      expect(ev.defaultPrevented).toBe(true);
+      expect(openExternal).toHaveBeenCalledWith('https://filmassistant.io');
+    } finally {
+      (isDesktop as jest.Mock).mockReturnValue(false);
+    }
+  });
+
+  it('um arquivo por tema (04/dez/2026): o lockup preto no claro, solto; a logo branca da nav no escuro', async () => {
+    show();
+    await screen.findByRole('heading', { name: 'My Story' });
+    const link = screen.getByTestId('shared-logo');
+    const img = () => link.querySelector('img') as HTMLImageElement;
+    expect(img().getAttribute('src')).toBe('lockup_FilmAssistant_black.png');
+    expect(link.style.background).toBe(''); // sem o pill escuro de antes
+    fireEvent.click(screen.getByTestId('shared-theme-toggle'));
+    expect(img().getAttribute('src')).toBe('fa-logo-nav.png');
+    expect(link.style.background).toBe('');
+  });
+
+  it('a logo também está na tela de erro e na de carregamento', async () => {
+    (fetchSharedStory as jest.Mock).mockRejectedValue(new SharedStoryError('not-found', 'gone'));
+    show();
+    await screen.findByRole('alert');
+    expect(screen.getByTestId('shared-logo')).toHaveAttribute('href', 'https://filmassistant.io');
   });
 });

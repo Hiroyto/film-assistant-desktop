@@ -386,10 +386,10 @@ const beatsOf = (e) => (Array.isArray(e.sub_events) ? e.sub_events : [])
     .map((b) => [b?.slugline, b?.description].map((x) => String(x ?? '').trim()).filter(Boolean).join(': '))
     .filter(Boolean)
     .slice(0, 12);
-/** No board do roteirista: viva, aceita na história (não `staged`) e fora da
- *  sandbox (cartas estacionadas não estão na história). A régua do `aliveEntities`
- *  do corkboard. */
-const onBoard = (e) => !e.deleted_at && e.staged !== '1' && e.state !== 'parked';
+/** No board do roteirista: viva e aceita na história (não `staged`). Desde o
+ *  board unificado (2026-11) `parked` não exclui: o Sandbox é o board, e nele
+ *  toda carta é lida como `parked`. */
+const onBoard = (e) => !e.deleted_at && e.staged !== '1';
 /** Cena contada: no board e não é backstory (a mesma régua da página de roteiro). */
 const isTold = (e) => e.type === 'event' && onBoard(e) && e.narrative_status !== 'backstory';
 // As entidades que um texto de roteiro pode trazer: as do HTML básico, o Latin-1
@@ -508,8 +508,107 @@ function buildCanvas(graph, sections, layout) {
     }
     return { cards, thread, boxes, involves, bonds };
 }
-/** O board como preview: seções em ordem de história, elenco e locais; com
- *  `layout`, também o palco (`canvas`). Pura. */
+// ---- O Sandbox ---------------------------------------------------------------
+/** Os campos de uma carta que o board do Sandbox desenha ou o card aberto mostra.
+ *  Tudo o mais (citações de evidência, tensões abertas, traços, estado da
+ *  plateia…) fica de fora. */
+const SANDBOX_CARD_FIELDS = [
+    'working_title', 'working_name', 'summary', 'description', 'int_ext', 'narrative_status', 'sub_events',
+    'card_color', 'color', 'set_colors', 'storyline_label', 'created_at', 'parked_at', 'seq_order', 'template', 'beat_done',
+];
+/** O que vai de um sticky: o texto e como ele está no board. `source` (a frase
+ *  do braindump), `dumpId` (o token do dump) e `fromAnswer` não vão. */
+const SANDBOX_STICKY_FIELDS = ['kind', 'text', 'label', 'about', 'worldKind', 'factKind', 'color', 'near', 'template', 'createdAt'];
+const SANDBOX_CARD_TYPES = new Set(['event', 'sequence', 'character', 'location']);
+const SANDBOX_STICKY_KINDS = new Set(['idea', 'note', 'dialogue', 'story']);
+const SANDBOX_PREFIX = 'sandbox#';
+const round = (p) => ({ x: Math.round(p.x), y: Math.round(p.y) });
+/** O board do Sandbox, aparado para o link (ver `SharedSandbox`). Pura. */
+export function buildSharedSandbox(graph, layout) {
+    const seen = new Set();
+    const entities = [];
+    for (const e of graph.entities ?? []) {
+        if (!onBoard(e) || !SANDBOX_CARD_TYPES.has(e.type) || seen.has(e.id))
+            continue;
+        seen.add(e.id);
+        const out = { id: e.id, type: e.type, state: 'parked' };
+        for (const k of SANDBOX_CARD_FIELDS)
+            if (e[k] !== undefined && e[k] !== null && e[k] !== '')
+                out[k] = e[k];
+        entities.push(out);
+    }
+    const ids = new Set(seen);
+    const fragments = [];
+    for (const f of graph.fragments ?? []) {
+        if (!f || !f.open || f.author === 'peer' || !SANDBOX_STICKY_KINDS.has(String(f.kind)) || !f.id || ids.has(f.id))
+            continue;
+        ids.add(f.id);
+        const out = {
+            id: f.id, kind: f.kind, author: f.author === 'writer' ? 'writer' : 'extractor', text: String(f.text ?? ''), source: '', label: String(f.label ?? ''), about: String(f.about ?? ''),
+            open: true, dumpId: '', attachedTo: f.attachedTo && seen.has(f.attachedTo) ? f.attachedTo : null, clusterId: f.clusterId || null, createdAt: String(f.createdAt ?? ''),
+        };
+        if (f.speaker && seen.has(f.speaker))
+            out.speaker = f.speaker;
+        const from = f;
+        const into = out;
+        for (const k of SANDBOX_STICKY_FIELDS) {
+            const v = from[k];
+            if (v !== undefined && v !== null && v !== '')
+                into[k] = v;
+        }
+        fragments.push(out);
+        if (out.clusterId)
+            ids.add(`group:${out.clusterId}`);
+    }
+    const world = [];
+    for (const w of graph.world ?? []) {
+        if (!w || !w.id || ids.has(w.id))
+            continue;
+        ids.add(w.id);
+        world.push({
+            id: w.id, kind: w.kind, title: String(w.title ?? ''), text: String(w.text ?? ''), label: String(w.label ?? ''), source: '',
+            touches: (w.touches ?? []).filter((t) => t && seen.has(t.id)).map((t) => ({ id: t.id, type: t.type, role: t.role })),
+            establishedIn: (w.establishedIn ?? []).filter((id) => seen.has(id)), createdAt: String(w.createdAt ?? ''),
+            ...(w.template ? { template: true } : {}), ...(w.near ? { near: w.near } : {}),
+        });
+    }
+    // Stickies pendurados em algo que não foi: soltos.
+    for (const f of fragments)
+        if (f.attachedTo && !ids.has(f.attachedTo))
+            f.attachedTo = null;
+    const g = graph.edges ?? {};
+    const both = (list) => (list ?? []).filter((x) => x && seen.has(x.from) && seen.has(x.to));
+    const pair = (x) => ({ from: x.from, to: x.to });
+    const edges = {
+        precedes: both(g.precedes).map(pair),
+        contains: both(g.contains).map(pair),
+        sequence_precedes: both(g.sequence_precedes).map(pair),
+        cross_precedes: both(g.cross_precedes).map(pair),
+        involves: both(g.involves).map(pair),
+        occurs_in: both(g.occurs_in).map(pair),
+        mentions: both(g.mentions).map(pair),
+        structural: both(g.structural).map((x) => ({ from: x.from, to: x.to, predicate: String(x.predicate ?? ''), ...(x.inverse_predicate ? { inverse_predicate: x.inverse_predicate } : {}) })),
+    };
+    // As posições do Sandbox: `sandbox#<chave>`, só as de quem está no retrato (a
+    // chave termina no id do item) e a geração do web dos personagens.
+    const positions = {};
+    for (const [key, p] of Object.entries(layout?.stored ?? {})) {
+        if (!key.startsWith(SANDBOX_PREFIX) || !p || !Number.isFinite(p.x) || !Number.isFinite(p.y))
+            continue;
+        const k = key.slice(SANDBOX_PREFIX.length);
+        const last = k.slice(k.lastIndexOf('#') + 1);
+        if (k === 'webgen' || ids.has(last))
+            positions[k] = round(p);
+    }
+    return {
+        entities, edges, fragments, world, positions,
+        ...(graph.labelSet ? { labelSet: graph.labelSet } : {}),
+        ...(Array.isArray(graph.labelSets) && graph.labelSets.length ? { labelSets: graph.labelSets } : {}),
+        ...(graph.paintSet ? { paintSet: graph.paintSet } : {}),
+    };
+}
+/** O board como preview: seções em ordem de história, elenco e locais, o
+ *  Sandbox; com `layout`, também o palco do corkboard (`canvas`). Pura. */
 export function buildSharedBoard(graph, layout) {
     const { entities, precedes, contains, sequencePrecedes, crossPrecedes } = spineInputs(graph);
     const byId = new Map(entities.map((e) => [e.id, e]));
@@ -575,7 +674,7 @@ export function buildSharedBoard(graph, layout) {
         .map((e) => ({ name: nameOf(e), description: textOf(e) }))
         .sort((a, b) => a.name.localeCompare(b.name));
     const shown = sections.filter((s) => s.title || s.scenes.length);
-    return { sections: shown, characters, locations, ...(layout ? { canvas: buildCanvas(graph, shown, layout) } : {}) };
+    return { sections: shown, characters, locations, ...(layout ? { canvas: buildCanvas(graph, shown, layout) } : {}), sandbox: buildSharedSandbox(graph, layout) };
 }
 /** O roteiro como preview: as páginas de cada cena em ordem de história, e por
  *  último o texto ainda não ligado a nenhuma cena (o scratch). Pura. */
@@ -613,9 +712,11 @@ export function buildShareSnapshot(scope, graph, sceneTexts = [], layout, toBloc
         ...(scope !== 'board' ? { script: buildSharedScript(graph, sceneTexts, toBlocks) } : {}),
     };
 }
-/** Um retrato sem nada para mostrar (board sem cenas, roteiro sem páginas). */
+/** Um retrato sem nada para mostrar (board sem cenas nem nada no Sandbox, roteiro sem páginas). */
 export function isEmptySnapshot(snapshot) {
-    const boardEmpty = !snapshot.board || snapshot.board.sections.every((s) => s.scenes.length === 0);
+    const sb = snapshot.board?.sandbox;
+    const sandboxEmpty = !sb || (sb.entities.every((e) => e.type === 'location') && !sb.fragments.length && !sb.world.length);
+    const boardEmpty = !snapshot.board || (snapshot.board.sections.every((s) => s.scenes.length === 0) && sandboxEmpty);
     const scriptEmpty = !snapshot.script || snapshot.script.scenes.length === 0;
     return boardEmpty && scriptEmpty;
 }
