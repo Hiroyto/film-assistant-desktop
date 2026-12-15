@@ -11,7 +11,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { flushPushNow } from '../../data/desktop-lifecycle';
 import {
-  bindFdxSync, chooseFdxCandidate, confirmFdxCandidate, discardFdxCandidate, dismissFdxUndo, openFdxSync,
+  bindFdxSync, chooseFdxCandidate, confirmFdxCandidate, discardFdxCandidate, dismissFdxUndo, fdxEditUnlocked, openFdxSync,
   resolveMissingScene, setFdxAuto, stopFdxSync, syncFdxNow, undoFdxResync,
 } from '../../lib/fdxSync';
 import { coworkExt, isFountainFile } from '../../lib/fountainCowork';
@@ -428,6 +428,18 @@ export function FdxCoworkControl({ storyId, auth, onSynced, onAiJob, strip }: Pr
           </div>
         )}
         <div style={{ marginBottom: 8, color: fileMissing || snap.status === 'error' ? '#f87171' : 'rgba(255,255,255,0.8)' }}>{statusLine}</div>
+        {fileMissing ? null : (
+          // A trava do cowork (FdxCoworkLockBar): o arquivo é o roteiro. Dito
+          // aqui também, onde o roteirista mexe nos cards.
+          <div style={{ marginBottom: 8, opacity: 0.7, lineHeight: 1.45 }} data-testid="cowork-follows">
+            {fdxEditUnlocked(storyId)
+              ? 'Script editing is unlocked: the screenplay follows the board’s card order again.'
+              : 'The screenplay follows this file: its text, scenes and order. Moving or trashing cards here doesn’t change it.'}
+            {run?.trashedKept && !fdxEditUnlocked(storyId)
+              ?` ${run.trashedKept} trashed card(s) still have their scene in the file, so the screenplay keeps them. Restore them from the Trash to see them here.`
+              : ''}
+          </div>
+        )}
         {fileMissing ? (
           <div style={{ marginBottom: 8, opacity: 0.7, lineHeight: 1.45 }}>
             Moved, renamed, deleted or on another computer. Choose it again — the board and its scene map stay as they are until you confirm.

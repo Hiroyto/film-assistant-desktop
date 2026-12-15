@@ -1,11 +1,14 @@
-// FdxCoworkLockBar — trava de edição do roteiro enquanto um arquivo (.fdx ou
-// .fountain) cowork a story. Dois escritores de save-scene-text (o arquivo, via motor, e o
-// editor daqui) sobrescreveriam um ao outro — o último save vence. Então o
-// editor nasce READ-ONLY enquanto o cowork está ligado para a story, com a
-// opção de destravar, que vem com o aviso do risco. A escolha vale para esta
-// sessão do app (sessionStorage): ao reabrir, volta a travado — o padrão seguro.
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { fdxCoworkFileFor } from '../../lib/fdxSync';
+// FdxCoworkLockBar — trava do roteiro enquanto um arquivo (.fdx ou .fountain)
+// cowork a story. Com a trava ligada o ARQUIVO é o roteiro: (1) o editor fica
+// READ-ONLY — dois escritores de save-scene-text (o arquivo, via motor, e o
+// editor daqui) sobrescreveriam um ao outro, o último save vence; (2) o roteiro
+// do app segue a ordem e as cenas do arquivo, não a ordem dos cards no board —
+// o board fica livre para rearranjar sem mexer no roteiro. Destravar
+// ("Enable editing…", com o aviso do risco) solta as duas coisas juntas. A
+// escolha vale para esta sessão do app (sessionStorage, em lib/fdxSync): ao
+// reabrir, volta a travado — o padrão seguro.
+import React, { useCallback, useMemo, useState } from 'react';
+import { fdxCoworkFileFor, fdxEditUnlocked, fdxScriptOrderFor, setFdxEditUnlocked } from '../../lib/fdxSync';
 import { isFountainFile } from '../../lib/fountainCowork';
 import { useFdxSync } from './useFdxSync';
 
@@ -15,37 +18,28 @@ export interface FdxCoworkLock {
   /** Travado: cowork ligado e edição não destravada. */
   readOnly: boolean;
   unlocked: boolean;
+  /** Travado E o mapa do arquivo já tem cenas: o roteiro segue o arquivo. Antes
+   *  do primeiro sync pousar, o roteiro ainda mostra a ordem do board. */
+  followingFile?: boolean;
   unlock: () => void;
   relock: () => void;
 }
 
-const unlockKey = (storyId: string): string => `ff-fdx-edit-unlock-${storyId}`;
-const readUnlock = (storyId: string | undefined): boolean => {
-  if (!storyId) return false;
-  try { return sessionStorage.getItem(unlockKey(storyId)) === '1'; } catch { return false; }
-};
-const writeUnlock = (storyId: string | undefined, on: boolean): void => {
-  if (!storyId) return;
-  try {
-    if (on) sessionStorage.setItem(unlockKey(storyId), '1');
-    else sessionStorage.removeItem(unlockKey(storyId));
-  } catch { /* storage privado/cheio: a escolha vale só até o reload */ }
-};
-
 /** O estado da trava para uma story: cowork ligado? destravado nesta sessão? */
 export function useFdxCoworkLock(storyId: string | undefined): FdxCoworkLock {
   const snap = useFdxSync();
-  const coworkFile = useMemo(() => {
-    // `snap` entra só para recomputar a cada emit do motor (bind/open/stop/
-    // resume); a fonte é o motor, se vinculado à story, senão o store persistido.
-    if (!storyId) return null;
-    return snap ? fdxCoworkFileFor(storyId) : null;
-  }, [storyId, snap]);
-  const [unlocked, setUnlocked] = useState(() => readUnlock(storyId));
-  useEffect(() => { setUnlocked(readUnlock(storyId)); }, [storyId]);
-  const unlock = useCallback(() => { writeUnlock(storyId, true); setUnlocked(true); }, [storyId]);
-  const relock = useCallback(() => { writeUnlock(storyId, false); setUnlocked(false); }, [storyId]);
-  return { coworkFile, readOnly: !!coworkFile && !unlocked, unlocked, unlock, relock };
+  // `snap` entra só para recomputar a cada emit do motor (bind/open/stop/
+  // resume, e o destravar, que também emite); a fonte é o motor, se vinculado
+  // à story, senão o store persistido; o destravar vem do sessionStorage.
+  const coworkFile = useMemo(() => (storyId && snap ? fdxCoworkFileFor(storyId) : null), [storyId, snap]);
+  const unlocked = useMemo(() => (snap ? fdxEditUnlocked(storyId) : false), [storyId, snap]);
+  const followingFile = useMemo(
+    () => !!storyId && !!coworkFile && !unlocked && fdxScriptOrderFor(storyId) !== null,
+    [storyId, coworkFile, unlocked, snap], // eslint-disable-line react-hooks/exhaustive-deps
+  );
+  const unlock = useCallback(() => setFdxEditUnlocked(storyId, true), [storyId]);
+  const relock = useCallback(() => setFdxEditUnlocked(storyId, false), [storyId]);
+  return { coworkFile, readOnly: !!coworkFile && !unlocked, unlocked, followingFile, unlock, relock };
 }
 
 const FONT = 'system-ui, sans-serif';
@@ -75,7 +69,17 @@ export function FdxCoworkLockBar({ lock, theme }: { lock: FdxCoworkLock; theme: 
           style={{ ...bar, background: dark ? 'rgba(93,212,200,0.08)' : 'rgba(15,127,159,0.08)', color: dark ? '#c9c9d1' : '#2c2c28' }}
         >
           <span>
-            Read-only. This screenplay is coworking with <strong>{lock.coworkFile}</strong>{fountain ? '' : ' in Final Draft'}. Edits made here would conflict with the file.
+            {lock.followingFile === false ? (
+              <>
+                Read-only. This screenplay is coworking with <strong>{lock.coworkFile}</strong>{fountain ? '' : ' in Final Draft'}.
+                Its scenes and order will follow the file once the first sync lands.
+              </>
+            ) : (
+              <>
+                Read-only. This screenplay follows <strong>{lock.coworkFile}</strong>{fountain ? '' : ' in Final Draft'}: its text, scenes and scene order.
+                Rearranging cards on the board doesn&rsquo;t change it.
+              </>
+            )}
           </span>
           <button type="button" style={{ ...btn, marginLeft: 'auto' }} onClick={() => setConfirming(true)}>Enable editing…</button>
         </div>
@@ -87,7 +91,8 @@ export function FdxCoworkLockBar({ lock, theme }: { lock: FdxCoworkLock; theme: 
         >
           <span aria-hidden>⚠</span>
           <span>
-            Editing enabled while the cowork is on. Changes here and saves from <strong>{lock.coworkFile}</strong> can overwrite each other.
+            Editing enabled while the cowork is on. Changes here and saves from <strong>{lock.coworkFile}</strong> can overwrite each other,
+            and the board&rsquo;s card order shapes this screenplay again.
           </span>
           <button type="button" style={{ ...btn, marginLeft: 'auto' }} onClick={lock.relock}>Back to read-only</button>
         </div>
@@ -117,6 +122,10 @@ export function FdxCoworkLockBar({ lock, theme }: { lock: FdxCoworkLock; theme: 
             <p style={{ margin: '0 0 8px', lineHeight: 1.5 }}>
               If you also edit here, the two copies can conflict: the file and the app write the same scenes, and the last save wins.
               Text you type here may be replaced by the next {fountain ? 'save of the file' : 'Final Draft save'}, or overwrite it.
+            </p>
+            <p style={{ margin: '0 0 8px', lineHeight: 1.5 }}>
+              The screenplay here will also follow the board again: moving, trashing or parking cards changes its scene order
+              and which scenes it shows, so it can drift from the file.
             </p>
             <p style={{ margin: 0, lineHeight: 1.5, opacity: 0.75 }}>Safer: edit {fountain ? 'the file' : 'in Final Draft'}, or stop the cowork first.</p>
             <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end', marginTop: 16, flexWrap: 'wrap' }}>

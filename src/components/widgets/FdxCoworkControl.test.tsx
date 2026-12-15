@@ -7,6 +7,7 @@ jest.mock('../../lib/fdxSync', () => ({
   confirmFdxCandidate: jest.fn(async () => true),
   discardFdxCandidate: jest.fn(async () => undefined),
   dismissFdxUndo: jest.fn(),
+  fdxEditUnlocked: jest.fn(() => false),
   undoFdxResync: jest.fn(async () => undefined),
   openFdxSync: jest.fn(async () => true),
   resolveMissingScene: jest.fn(async () => undefined),

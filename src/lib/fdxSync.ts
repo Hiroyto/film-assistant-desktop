@@ -136,6 +136,11 @@ export interface FdxSceneRecord {
   headingNorm: string;
   bodyHash: string;
   lastSeenAt: string;
+  /** Posição da cena no arquivo (entre as cenas com heading) na última rodada
+   *  que a viu. É a ordem do roteiro do app enquanto a trava do cowork está
+   *  ligada (scriptOrderOf). Registros antigos não têm: valem pela ordem de
+   *  inserção do mapa, que já é a do arquivo. */
+  idx?: number;
   /** Setado quando a cena sumiu do .fdx (keep-bias: o card fica). */
   missingSince?: string;
   /** O roteirista escolheu KEEP para a cena sumida: o texto dela sai das
@@ -224,6 +229,27 @@ function persistStore(storyId: string, store: FdxSyncStore): void {
   } catch {
     /* quota/privado — o mapa volta a ser reconstruído por matching no próximo sync */
   }
+}
+
+/** A ordem do roteiro segundo o ARQUIVO: os cards das cenas vivas do mapa, na
+ *  ordem em que as cenas aparecem no arquivo. Um card que junta várias cenas
+ *  entra uma vez, na posição da primeira. Cenas que sumiram do arquivo ficam de
+ *  fora (o arquivo não as tem mais). Puro, para teste. */
+export function scriptOrderOf(st: FdxSyncStore): string[] {
+  const live = Object.values(st.scenes).filter((r) => !r.missingSince);
+  // sort é estável: registros sem idx (mapas antigos) ficam na ordem de
+  // inserção, que é a do arquivo (runSync monta o mapa na ordem das cenas).
+  const order = live
+    .map((r, k) => ({ r, k }))
+    .sort((a, b) => (a.r.idx ?? Number.MAX_SAFE_INTEGER) - (b.r.idx ?? Number.MAX_SAFE_INTEGER) || a.k - b.k);
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const { r } of order) {
+    if (seen.has(r.eventId)) continue;
+    seen.add(r.eventId);
+    out.push(r.eventId);
+  }
+  return out;
 }
 
 // ---- Matching de identidade (puro) -----------------------------------------
@@ -556,6 +582,10 @@ export interface FdxRunSummary {
   extracted: number;
   missing: number;
   errors: number;
+  /** Cards apagados no board cujas cenas o arquivo ainda tem. Com a trava do
+   *  cowork ligada a cena continua presa ao card (no Trash), sem ir de novo
+   *  para a IA, e segue no roteiro do app. */
+  trashedKept?: number;
 }
 
 export interface FdxSyncSnapshot {
@@ -678,6 +708,17 @@ let boundAuth: Auth | null = null;
 let store: FdxSyncStore = emptyStore();
 let active = false;
 let lastPayload: FdxPayload | null = null;
+/** A leitura do arquivo da última rodada CONCLUÍDA: a que o mapa descreve (o
+ *  idx de cada registro aponta para ela). `lastPayload` pode ser mais nova. */
+let lastRunPayload: FdxPayload | null = null;
+/** Cards no Trash que o mapa ainda segura (trava ligada), pela última rodada:
+ *  ficam fora das contagens "on board" e das decisões de cena sumida. */
+let trashedIds = new Set<string>();
+/** Remaps do strip que chegaram com uma rodada em curso: a rodada troca o mapa
+ *  inteiro no fim (store.scenes = nextScenes), então são reaplicados nele. */
+let remapsDuringRun: Array<{ from: string[]; toId: string }> = [];
+/** Pede uma rodada logo depois da atual (remap reaplicado). */
+let rerunAfter = false;
 /** Nome do arquivo que a reconexão não encontrou (ver resumeFdxSync). */
 let fileMissing: string | undefined;
 /** Arquivo escolhido na reconexão, à espera de confirmação: o shell já o
@@ -715,8 +756,10 @@ export function subscribeFdxSync(fn: () => void): () => void {
 const liveRecords = (): FdxSceneRecord[] => Object.values(store.scenes).filter((r) => !r.missingSince);
 
 export function getFdxSyncSnapshot(): FdxSyncSnapshot {
-  const recs = Object.values(store.scenes);
-  const live = liveRecords();
+  // Cards no Trash (trava ligada) não estão "on board" e não pedem decisão de
+  // cena sumida até voltarem do Trash.
+  const recs = Object.values(store.scenes).filter((r) => !trashedIds.has(r.eventId));
+  const live = liveRecords().filter((r) => !trashedIds.has(r.eventId));
   return {
     bound: !!storyId,
     storyId,
@@ -769,6 +812,9 @@ export function bindFdxSync(nextStoryId: string, auth: Auth | null): void {
     storyId = nextStoryId;
     store = loadStore(nextStoryId);
     lastPayload = null;
+    lastRunPayload = null;
+    trashedIds = new Set();
+    remapsDuringRun = [];
     lastError = undefined;
     lastSyncAt = undefined;
     lastChangeAt = undefined;
@@ -950,6 +996,73 @@ export function fdxCoworkFileFor(sid: string): string | null {
   return on ? st.fileName ?? st.filePath ?? '.fdx' : null;
 }
 
+// ---- A trava do cowork -------------------------------------------------------
+// Com o cowork ligado, o ARQUIVO é o roteiro: texto, ordem e cenas. A trava
+// (FdxCoworkLockBar) deixa o editor de roteiro read-only e faz o roteiro do app
+// seguir o arquivo em vez da ordem dos cards no board, que fica livre para
+// rearranjar. "Enable editing…" destrava as duas coisas juntas, por story e por
+// sessão do app (sessionStorage): ao reabrir, volta a travado, o padrão seguro.
+
+const unlockKey = (sid: string): string => `ff-fdx-edit-unlock-${sid}`;
+
+/** O roteirista destravou a edição desta story nesta sessão? */
+export function fdxEditUnlocked(sid: string | undefined): boolean {
+  if (!sid) return false;
+  try { return sessionStorage.getItem(unlockKey(sid)) === '1'; } catch { return false; }
+}
+
+/** Destrava/trava a edição da story. Avisa os assinantes: as telas que leem a
+ *  trava (editor de roteiro, Focus > Draft) se recalculam juntas. */
+export function setFdxEditUnlocked(sid: string | undefined, on: boolean): void {
+  if (!sid) return;
+  try {
+    if (on) sessionStorage.setItem(unlockKey(sid), '1');
+    else sessionStorage.removeItem(unlockKey(sid));
+  } catch { /* storage privado/cheio: a escolha vale só até o reload */ }
+  emit();
+}
+
+/** A trava está ligada para a story: cowork ligado e edição não destravada. */
+export function fdxCoworkLockedFor(sid: string): boolean {
+  return !!fdxCoworkFileFor(sid) && !fdxEditUnlocked(sid);
+}
+
+/** Com a trava ligada, a ordem do roteiro do app segundo o arquivo (eventIds;
+ *  ver scriptOrderOf). null = siga o board: sem cowork, edição destravada, ou
+ *  mapa ainda vazio (o primeiro sync não pousou). */
+export function fdxScriptOrderFor(sid: string): string[] | null {
+  if (!fdxCoworkLockedFor(sid)) return null;
+  const order = scriptOrderOf(storyId === sid ? store : loadStore(sid));
+  return order.length ? order : null;
+}
+
+/** As páginas de um card montadas direto da leitura do arquivo que o mapa
+ *  descreve (a da última rodada concluída), sem passar pelo servidor. Com a
+ *  trava, o roteiro prefere estas: são o arquivo mesmo quando o servidor ficou
+ *  para trás (card no Trash, que o motor não grava; card recém-restaurado).
+ *  null quando o motor não está vinculado à story, não houve rodada, ou alguma
+ *  cena do card não é achada (o roteiro usa então as páginas do servidor —
+ *  nunca páginas com cenas faltando). */
+export function fdxFilePagesFor(sid: string, eventId: string): string | null {
+  if (storyId !== sid || !lastRunPayload?.ok) return null;
+  const recs = Object.values(store.scenes)
+    .filter((r) => r.eventId === eventId && !r.missingSince)
+    .sort((a, b) => (a.idx ?? Number.MAX_SAFE_INTEGER) - (b.idx ?? Number.MAX_SAFE_INTEGER));
+  if (!recs.length) return null;
+  // idx conta só as cenas com heading, como o matching (matchScenes).
+  const headed = lastRunPayload.scenes.filter((s) => s.heading && s.heading.trim());
+  const scenes: FdxScene[] = [];
+  for (const r of recs) {
+    const at = r.idx !== undefined ? headed[r.idx] : undefined;
+    const s = at && normHeading(at.heading) === r.headingNorm
+      ? at
+      : headed.find((x) => x.number === r.number && normHeading(x.heading) === r.headingNorm);
+    if (!s) return null;
+    scenes.push(s);
+  }
+  return scenesToPages(eventId, scenes).html;
+}
+
 // ---- Arquivo novo depois de um `fileMissing`: escolher → conferir → confirmar → desfazer
 
 /** Comparação de um arquivo candidato com o mapa persistido da story. */
@@ -1055,6 +1168,7 @@ export async function undoFdxResync(): Promise<void> {
   store = restored;
   persistStore(sid, store);
   lastPayload = null; lastSyncAt = undefined; lastRun = undefined; dirty = false; status = 'idle'; lastError = undefined;
+  lastRunPayload = null; trashedIds = new Set();
   fileMissing = store.fileName ?? store.filePath;
   emit();
   if (u.jobId) {
@@ -1179,8 +1293,10 @@ export async function resolveMissingScene(recordId: string, choice: 'keep' | 'tr
  *  esperar o próximo save do Final Draft. */
 export function remapFdxSyncCard(from: string | string[], toId: string): void {
   if (!storyId) return;
-  const moved = remapStoreCard(store, Array.isArray(from) ? from : [from], toId);
+  const fromIds = Array.isArray(from) ? from : [from];
+  const moved = remapStoreCard(store, fromIds, toId);
   if (moved === 0) return;
+  if (running) remapsDuringRun.push({ from: fromIds, toId });
   persistStore(storyId, store);
   console.info('[fdx-sync] remapped scene records after a strip answer', { from, toId, moved });
   emit();
@@ -1215,13 +1331,31 @@ async function runSync(payload: FdxPayload, opts?: { manual?: boolean }): Promis
     const titleOf = new Map(cards.map((e) => [e.id, String(e.working_title ?? e.working_name ?? '')]));
     const matched = matchScenes(store, payload.scenes, cards);
     const matches = matched.matches;
-    // Card apagado no board (Trash) → a cena perdeu o card: volta a ser nova e
-    // vai para a IA. Registros sumidos cujo card morreu não pedem decisão.
+    // Card apagado no board (Trash) com a cena ainda no arquivo:
+    //  - trava LIGADA (o padrão): o arquivo é o roteiro, o board só rearranja
+    //    cards. A cena continua presa ao card apagado e segue no roteiro do app;
+    //    o motor não grava nem extrai nele (`dead`) e NÃO manda a cena de novo
+    //    para a IA — antes isso mintava um card duplicado a cada Trash. Restaurar
+    //    o card do Trash devolve tudo (a próxima rodada regrava se o arquivo mudou).
+    //  - trava DESLIGADA ("Enable editing…"): o board volta a mandar no roteiro;
+    //    a cena perdeu o card, volta a ser nova e vai para a IA, como antes.
+    // Só vale para card que EXISTE no Trash (soft-delete); registro de um card
+    // que nem existe mais segue o caminho antigo.
+    // Registros sumidos cujo card morreu não pedem decisão — menos os de um card
+    // no Trash com a trava ligada: ficam no mapa (escondidos das decisões pelo
+    // snapshot) para que restaurar o card não regrave as páginas sem a cena
+    // sumida antes de o roteirista decidir (keep-bias).
     const alive = new Set(cards.filter((e) => !e.deleted_at).map((e) => e.id));
+    const keepDead = fdxCoworkLockedFor(sid);
+    const trashed = new Set(keepDead ? cards.filter((e) => e.deleted_at).map((e) => e.id) : []);
+    const dead = new Set<string>();
     for (const m of matches) {
-      if (m.eventId && !alive.has(m.eventId)) { m.eventId = null; m.record = undefined; m.via = 'new'; }
+      if (!m.eventId || alive.has(m.eventId)) continue;
+      if (m.record && trashed.has(m.eventId)) dead.add(m.eventId);
+      else { m.eventId = null; m.record = undefined; m.via = 'new'; }
     }
-    const missing = matched.missing.filter((r) => alive.has(r.eventId));
+    if (dead.size) summary.trashedKept = dead.size;
+    const missing = matched.missing.filter((r) => alive.has(r.eventId) || trashed.has(r.eventId));
     const now = new Date().toISOString();
     const keyOf = (number: string, headingNorm: string): string => `${number}|${headingNorm}`;
 
@@ -1339,8 +1473,10 @@ async function runSync(payload: FdxPayload, opts?: { manual?: boolean }): Promis
       const id = rec?.id ?? newRecordId();
       nextScenes[id] = {
         id, eventId, number: m.scene.number, heading: m.scene.heading.trim(), headingNorm: m.headingNorm,
-        bodyHash: m.bodyHash, lastSeenAt: now,
+        bodyHash: m.bodyHash, lastSeenAt: now, idx: i,
       };
+      // Card no Trash (trava ligada): o registro fica, as lanes não rodam nele.
+      if (dead.has(eventId)) continue;
       const g = byEvent.get(eventId) ?? { scenes: [], aiHashes: [], firstIdx: i };
       g.scenes.push(m.scene);
       g.aiHashes.push(aiHash);
@@ -1416,7 +1552,7 @@ async function runSync(payload: FdxPayload, opts?: { manual?: boolean }): Promis
         let tailSceneId: string | undefined;
         for (let i = group[0] - 1; i >= 0; i--) {
           const id = matches[i].eventId;
-          if (id) { tailSceneId = id; break; }
+          if (id && !dead.has(id)) { tailSceneId = id; break; } // nunca encadear num card do Trash
         }
         const tailGroup = tailSceneId ? byEvent.get(tailSceneId) : undefined;
         const tailText = tailGroup ? scenesToPages(tailSceneId!, tailGroup.scenes).text.slice(-300) : '';
@@ -1465,8 +1601,17 @@ async function runSync(payload: FdxPayload, opts?: { manual?: boolean }): Promis
     for (const r of missing) {
       nextScenes[r.id] = { ...r, missingSince: r.missingSince ?? now };
     }
-    summary.missing = missing.filter((r) => !r.decision).length;
+    summary.missing = missing.filter((r) => !r.decision && !trashed.has(r.eventId)).length;
     store.scenes = nextScenes;
+    // Respostas do strip que remapearam cards DURANTE esta rodada: o mapa novo
+    // foi montado antes delas e as desfaria (o registro voltaria para o card
+    // morto e, com a trava, ficaria preso a ele).
+    const replayed = remapsDuringRun.length > 0;
+    for (const r of remapsDuringRun) remapStoreCard(store, r.from, r.toId);
+    remapsDuringRun = [];
+    if (replayed) rerunAfter = true;
+    lastRunPayload = payload;
+    trashedIds = new Set(Object.values(store.scenes).map((r) => r.eventId).filter((id) => trashed.has(id)));
     // Estado de cards que nenhum registro referencia mais é lixo.
     const referenced = new Set(Object.values(nextScenes).map((r) => r.eventId));
     for (const k of Object.keys(store.events)) if (!referenced.has(k)) delete store.events[k];
@@ -1491,7 +1636,12 @@ async function runSync(payload: FdxPayload, opts?: { manual?: boolean }): Promis
     emit();
     const next = pendingPayload;
     pendingPayload = null;
+    const forced = rerunAfter;
+    rerunAfter = false;
     if (next && active && store.auto) void runSync(next);
+    // Um remap reaplicado pede a rodada que ele mesmo teria rodado (as páginas
+    // do sobrevivente), com auto ligado ou não.
+    else if (forced && active && lastPayload?.ok) void runSync(lastPayload);
   }
 }
 
@@ -1500,6 +1650,7 @@ export function __resetFdxSyncForTests(): void {
   if (debounceTimer) { clearTimeout(debounceTimer); debounceTimer = null; }
   clearPoll();
   storyId = null; boundAuth = null; store = emptyStore(); active = false; lastPayload = null;
+  lastRunPayload = null; trashedIds = new Set(); remapsDuringRun = []; rerunAfter = false;
   fileMissing = undefined; resumeTriedFor = null; candidate = null; undoPoint = null;
   status = 'idle'; lastError = undefined; lastSyncAt = undefined; lastChangeAt = undefined; dirty = false;
   running = false; pendingPayload = null; progress = undefined; lastRun = undefined;
