@@ -183,11 +183,13 @@ export function subplotPath(chip: SubplotChip): string {
 /** FIL-711: the Subplots set in the strip. A chip per subplot (its colour, name,
  *  scene count), pending suggestions as dashed "Suggested" chips, "+ subplot".
  *  A click opens a chip in place; the set never paints the frames. */
-export function SubplotStrip({ chips, suggestions, dark, onOpen, openId, renderOpen, onNew, newSlot, switcher, landing }: {
+export function SubplotStrip({ chips, suggestions, dark, onOpen, openId, renderOpen, onNew, newSlot, switcher, landing, onHover }: {
   chips: SubplotChip[]; suggestions: SubplotChip[]; dark: boolean; onOpen: (id: string) => void; openId?: string | null;
   renderOpen?: (chip: SubplotChip) => React.ReactNode; onNew?: () => void;
   /** In place of + Subplot (the Characters set's picker of who to follow). */
-  newSlot?: React.ReactNode; switcher?: React.ReactNode; landing?: string | null }) {
+  newSlot?: React.ReactNode; switcher?: React.ReactNode; landing?: string | null;
+  /** The pointer on a pill, or off it: its scenes light on the board (FIL-743). */
+  onHover?: (id: string | null) => void }) {
   const muted = dark ? '#8a8a93' : '#8a8578';
   const ink = dark ? '#e6e6ea' : '#1d2230';
   const chip = (c: SubplotChip, suggested: boolean) => {
@@ -195,7 +197,8 @@ export function SubplotStrip({ chips, suggestions, dark, onOpen, openId, renderO
     if (renderOpen && openId === key) return <React.Fragment key={key}>{renderOpen(c)}</React.Fragment>;
     const col = shade(c.color, dark);
     return (
-      <button key={key} type="button" data-subplot-chip={key} onClick={(e) => { notePill(e.currentTarget); onOpen(key); }} title="Open: its scenes light up"
+      <button key={key} type="button" data-subplot-chip={key} onClick={(e) => { onHover?.(null); notePill(e.currentTarget); onOpen(key); }} title="Open: its scenes light up"
+        onPointerEnter={suggested ? undefined : () => onHover?.(c.id)} onPointerLeave={suggested ? undefined : () => onHover?.(null)}
         style={{ display: 'inline-flex', flexShrink: 0, alignItems: 'center', gap: 6, height: 28, padding: '0 9px 0 6px', borderRadius: 999, border: `1px ${suggested ? 'dashed' : 'solid'} ${suggested ? muted : (dark ? '#2a2a30' : '#e3dbcb')}`, background: suggested ? 'transparent' : (dark ? '#1a1a1e' : '#fff'), color: ink, font: 'inherit', fontSize: 12, fontWeight: 600, cursor: 'pointer', fontFamily: sans, animation: landing === key ? 'sbxSeqLand 600ms ease-out' : undefined }}>
         <span aria-hidden style={{ width: 12, height: 12, borderRadius: '50%', background: suggested ? 'transparent' : col, border: suggested ? `1.5px dashed ${muted}` : 'none', boxSizing: 'border-box' }} />
         <span style={{ maxWidth: 220, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{c.name}</span>
@@ -215,7 +218,7 @@ export function SubplotStrip({ chips, suggestions, dark, onOpen, openId, renderO
       {newSlot}
       {!newSlot && onNew && <button type="button" data-subplot-new onClick={onNew} title="Make a subplot" style={{ flexShrink: 0, height: 28, padding: '0 12px', borderRadius: 999, border: `1px solid ${dark ? '#2a2a30' : '#e3dbcb'}`, background: 'transparent', color: muted, font: 'inherit', fontSize: 12, fontWeight: 600, cursor: 'pointer', fontFamily: sans, whiteSpace: 'nowrap', display: 'inline-flex', alignItems: 'center', gap: 5 }}><span aria-hidden style={{ fontSize: 14, lineHeight: 1 }}>+</span>Subplot</button>}
       </Chips>
-      <span data-subplot-dots-note style={{ marginLeft: 'auto', flexShrink: 0, fontSize: 12, color: muted, paddingRight: 10 }}>Shown as dots on scenes</span>
+      <span data-subplot-dots-note style={{ marginLeft: 'auto', flexShrink: 0, fontSize: 12, color: muted, paddingRight: 10 }}>Shown on each scene's left edge</span>
     </div>
   );
 }
@@ -440,19 +443,34 @@ export function SetSwitcher({ sets, current, dark, onPick, onNew, onRemove, onRe
   return (
     <span style={{ position: 'relative', display: 'inline-flex', alignItems: 'center', flexShrink: 0, marginRight: 4 }} onPointerDown={stop}>
       <style>{`[data-set-switcher]:hover{border-color:${dark ? '#4a4a55' : '#cfc4ae'}!important;background:${dark ? 'rgba(255,255,255,.09)' : '#f3ecdd'}!important}[data-set-menu] [data-set-row]:hover,[data-set-menu] [role="menuitem"]:hover{background:${dark ? 'rgba(255,255,255,.06)' : 'rgba(0,0,0,.04)'}}[data-set-menu] [data-set-row] [data-set-tools]{opacity:.45}[data-set-menu] [data-set-row]:hover [data-set-tools],[data-set-menu] [data-set-row]:focus-within [data-set-tools]{opacity:1}[data-set-menu] [data-set-tools] button:hover{background:${dark ? 'rgba(255,255,255,.1)' : 'rgba(0,0,0,.07)'}!important;color:${ink}!important}`}</style>
+      {/* COLOR BY, IN PLAIN SIGHT (FIL-743: testers could not find the strip's
+          sets, and "group by character" was buried in this menu). The three
+          sets the app keeps are one click each; the writer's own sets, and
+          making one, stay in the menu beside them. */}
+      <span data-color-by-label style={{ fontSize: 12, fontWeight: 600, color: muted, marginRight: 8, whiteSpace: 'nowrap', fontFamily: sans }}>Color by</span>
+      <span role="radiogroup" aria-label="Color scenes by" data-color-by style={{ display: 'inline-flex', height: 26, borderRadius: 7, border: `1px solid ${dark ? '#33333b' : '#e3dbcb'}`, overflow: 'hidden', marginRight: 6, background: dark ? 'rgba(255,255,255,.04)' : '#faf6ee' }}>
+        {sets.filter((x) => !ownSet(x.id)).map((x, i) => {
+          const on = x.id === current;
+          return (
+            <button key={x.id} type="button" role="radio" aria-checked={on} data-color-by-choice={x.id} title={x.hint} onClick={() => { if (!on) onPick(x.id); }}
+              style={{ border: 'none', borderLeft: i ? `1px solid ${dark ? '#33333b' : '#e3dbcb'}` : 'none', padding: '0 10px', font: 'inherit', fontFamily: sans, fontSize: 12, fontWeight: 650, cursor: on ? 'default' : 'pointer', whiteSpace: 'nowrap', background: on ? (dark ? '#e8e8ec' : '#2c2c28') : 'transparent', color: on ? (dark ? '#1d2230' : '#fffdf7') : ink }}>{x.name}</button>
+          );
+        })}
+      </span>
       <button ref={btnRef} type="button" data-set-switcher aria-haspopup="menu" aria-expanded={open}
         title={`${cur?.hint ? `${cur.name}: ${cur.hint}\n\n` : ''}Click to switch to another set or make one.`}
         onClick={toggle}
         style={{ display: 'inline-flex', alignItems: 'center', gap: 6, height: 26, padding: '0 8px 0 10px', borderRadius: 7, border: `1px solid ${open ? (dark ? '#4a4a55' : '#cfc4ae') : (dark ? '#33333b' : '#e3dbcb')}`, background: open ? (dark ? 'rgba(255,255,255,.09)' : '#f3ecdd') : (dark ? 'rgba(255,255,255,.04)' : '#faf6ee'), color: ink, cursor: 'pointer', font: 'inherit', fontFamily: sans, fontSize: 12, fontWeight: 650, boxShadow: dark ? 'none' : '0 1px 0 rgba(120,90,40,.06)', transition: 'background 120ms ease, border-color 120ms ease' }}>
-        <span style={{ maxWidth: 160, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{cur?.name ?? 'Custom labels'}</span>
+        <span style={{ maxWidth: 160, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{cur && ownSet(cur.id) ? cur.name : 'Your sets'}</span>
         <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={3} strokeLinecap="round" strokeLinejoin="round" aria-hidden style={{ color: muted, transform: open ? 'rotate(180deg)' : 'none', transition: 'transform 120ms ease' }}><path d="m6 9 6 6 6-6" /></svg>
       </button>
       {open && at && typeof document !== 'undefined' && createPortal(
         <div onPointerDown={stop} style={{ fontFamily: sans }}>
           <div onClick={() => setOpen(false)} style={{ position: 'fixed', inset: 0, zIndex: 1340 }} />
           <div role="menu" data-set-menu onMouseLeave={() => setTip(null)} style={{ position: 'fixed', top: at.top, left: at.left, zIndex: 1341, maxHeight: `calc(100vh - ${Math.round(at.top) + 16}px)`, overflowY: 'auto', width: MENU_W, boxSizing: 'border-box', background: dark ? '#1a1a1e' : '#fffdf7', border: `1px solid ${dark ? '#2e2e35' : '#e3dbcb'}`, borderRadius: 9, boxShadow: '0 14px 40px rgba(0,0,0,.28)', padding: 6, fontFamily: sans, textTransform: 'none', letterSpacing: 0 }}>
-            <div style={{ fontSize: 10, fontWeight: 700, letterSpacing: '.6px', textTransform: 'uppercase', color: muted, padding: '4px 8px 6px' }}>Group scenes by</div>
-            {sets.map((x) => {
+            {/* Only the writer's own sets: Subplots and Characters are one click
+                each in the switch beside this menu (2026-12-14). */}
+            {sets.filter((x) => ownSet(x.id)).map((x) => {
               const mine = ownSet(x.id);
               if (renaming?.id === x.id) return (
                 <div key={x.id} data-set-rename-ask style={{ padding: '4px 6px 6px' }}>

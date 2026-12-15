@@ -2141,6 +2141,18 @@ export async function updateArc(
   return (result.data?.body ?? result.data) as UpdateArcResponse;
 }
 
+/** The word the writer calls a header by (Sequence, Act, their own); '' clears
+ *  it back to the default. Only the label: the kind does not change. */
+export async function setSequenceLabel(
+  req: { sequenceId: string; projectId: string; label: string },
+  token: string,
+): Promise<{ sequenceId: string; label: string }> {
+  if (useMock) return Promise.resolve({ sequenceId: req.sequenceId, label: req.label });
+  const result = await freshApiCall(apiPath!, { event: 'set-sequence-label', ...req }, token);
+  if (!result.success) throw new Error(result.error || 'set-sequence-label failed');
+  return (result.data?.body ?? result.data) as { sequenceId: string; label: string };
+}
+
 /** Set a Sequence's writer-chosen container color (6-digit hex, or '' to clear). */
 export async function setSequenceColor(
   req: { sequenceId: string; projectId: string; color: string },

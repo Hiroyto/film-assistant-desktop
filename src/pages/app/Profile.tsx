@@ -12,7 +12,7 @@ import { toast } from 'react-hot-toast';
 import { User } from '../../models/user'
 import { useAuthenticator } from '@aws-amplify/ui-react';
 import { useNavigate } from 'react-router-dom';
-import { resolveStoryWorkflow } from '../../lib/storyWorkflows';
+import { boardPath } from '../../lib/boardRoute';
 import { clearStoredGraph } from '../../lib/localGraphStore';
 import { storyRepo } from '../../data/local-db/repositories';
 import { worksFromLocal } from '../../features/story-workspace/model/worksFromLocal';
@@ -20,7 +20,6 @@ import { Settings, CreditCard } from "lucide-react";
 import Footer from "../../components/footer";
 import { isDesktop, openExternal } from "../../lib/ipcClient";
 import { isLocalFirst } from "../../lib/localFirst";
-import { useStoryUI } from "../../components/ui/StoryUIContext";
 
 
 const STORIES_LIMIT = 35;
@@ -38,7 +37,6 @@ export default function Profile(props: any) {
     const [deletingItems, setDeletingItems] = useState(new Set<string>());
     const [loading, setLoading] = useState(false);
     const navigate = useNavigate();
-    const { setStoryChangeSource } = useStoryUI();
     const boardSummaries = useBoardSummaries(token, user?.works);
     const storyCount = Object.keys(user?.works ?? {}).length;
 
@@ -189,94 +187,11 @@ export default function Profile(props: any) {
         );
     }
 
-    // const handleLoadWork = (storyId: string) => {
-    //     loadWork.mutate(storyId);
-    // };
-
-    const loadWork = async (storyId: string) => {
-        // Corkboard stories always reopen on the corkboard.
-        if (resolveStoryWorkflow(user?.works?.[storyId], storyId) === 'freeform') {
-            navigate(`/freeform/${storyId}`);
-            return;
-        }
-        try {
-            // Auto-save current work if it has any content
-            if (data.title && data.storyId && Object.values(data).some(value =>
-                typeof value === 'string' && value.trim() !== ""
-            )) {
-                console.log('🔄 Auto-saving current work before switching stories');
-                await mutateSave.mutateAsync(data.title);
-                toast.success(`Saved current work: ${data.title}`);
-            }
-            // Load the new story
-            executeLoad(storyId);
-        } catch (error) {
-            console.error('Error auto-saving before switch:', error);
-            // Still proceed to load even if save fails
-            executeLoad(storyId);
-        }
+    // Every story opens on the board (FIL-733): the outline editor is
+    // retired, and nothing here saves into the old outline fields.
+    const loadWork = (storyId: string) => {
+        navigate(boardPath(storyId));
     };
-
-    const mutateSave = useMutation({
-        mutationFn: (title: string) => {
-            return save(title);
-        },
-        onSuccess: (res: any) => {
-            if (res.data.statusCode === 200) {
-                // Update the user's works list with the response
-                setUser((user: User) => ({ ...user, works: res.data.body.works }));
-            }
-        },
-        onError: (error: any) => {
-            console.log("error");
-        },
-    });
-
-    const executeLoad = (storyId: string) => {
-        const storyData = user?.works[storyId];
-        if (storyData) {
-            setStoryChangeSource("user");
-            setData(storyData);
-            debouncedSave(storyData);
-            navigate('/home');
-            toast.success(`Loaded story: ${storyData.title}`);
-        } else {
-            toast.error("Story not found");
-        }
-    };
-
-    const save = async (title: string) => {
-        const payload: any = {
-            "event": "save",
-            "title": title,
-            "userId": token?.payload['cognito:username'],
-            // All story segments (M = Mood/Setting, T = Theme, G = Genre, etc.)
-            "M": data.M,
-            "T": data.T,
-            "G": data.G,
-            "CQ": data.CQ,
-            "SUM": data.SUM,
-            "S1": data.S1,
-            "S2": data.S2,
-            "S3": data.S3,
-            "S4": data.S4,
-            "S5": data.S5,
-            "S6": data.S6,
-            "S7": data.S7,
-            "S8": data.S8,
-            "S9": data.S9
-        };
-
-        // Include storyId if it exists (for updates vs. new stories)
-        if (data.storyId) {
-            payload.storyId = data.storyId;
-        }
-
-        return await axios.post(`${process.env.REACT_APP_URL}/works`, payload, {
-            headers: { "Authorization": token?.toString() }
-        });
-    }
-
 
     return (
         <Theme appearance="dark">

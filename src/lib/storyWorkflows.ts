@@ -55,16 +55,13 @@ export function markStoryWorkflow(storyId: string, workflow: StoryWorkflow): voi
   }
 }
 
-/** The workflow a story belongs to. Work-record field wins; localStorage
- *  fallback covers a backend that drops the field; default is the corkboard
- *  (2026-10-18, Ben: nothing defaults to outline). Records that predate the
- *  field were backfilled to an explicit workflow, outline where they hold
- *  outline content. */
+/** The workflow a story belongs to. Every story opens on the board (FIL-733,
+ *  2026-12-12): the outline editor is retired, so a record that still says
+ *  'outline' (an old story, or one the works backend stamped that way on a
+ *  save that named no workflow) is a board story like any other. */
 export function resolveStoryWorkflow(
-  story: { workflow?: string | null } | undefined | null,
-  storyId: string,
+  _story: { workflow?: string | null } | undefined | null,
+  _storyId: string,
 ): StoryWorkflow {
-  if (story?.workflow === 'freeform') return 'freeform';
-  if (story?.workflow === 'outline') return 'outline';
-  return readMap()[storyId] === 'outline' ? 'outline' : 'freeform';
+  return 'freeform';
 }

@@ -70,7 +70,10 @@ export function sandboxStage(sb: SharedSandboxData, saved: Record<string, Pos>, 
   const seqChips = sequencesInOrder(entities, edges).map((c) => ({ ...c, color: own(byId.get(c.id)) || BEAT_PURPLE }));
   const sceneIds = entities.filter((e) => !e.deleted_at && e.state === 'parked' && e.type === 'event').map((e) => e.id);
   const precedes: Link[] = edges.precedes ?? [];
-  const beatRes = beatLine(seqChips.map((c) => ({ id: c.id, color: c.color, scenes: c.scenes })), sceneIds, precedes, edges.cross_precedes ?? []);
+  // A ordem que o roteirista deu à mão na grade (order#, FIL-747), como a
+  // página do Sandbox passa: sem ela, cenas sem link caem noutra ordem aqui.
+  const writerOrder = Object.entries(saved).filter(([k]) => k.startsWith('order#')).sort((a, b) => a[1].x - b[1].x).map(([k]) => k.slice('order#'.length));
+  const beatRes = beatLine(seqChips.map((c) => ({ id: c.id, color: c.color, scenes: c.scenes })), sceneIds, precedes, edges.cross_precedes ?? [], writerOrder);
   const lineLinks: Link[] = [...precedes, ...beatRes.links];
   const colorOf = new Map(seqChips.map((c) => [c.id, c.color]));
   const coded = new Set(entities.filter((e) => e.type === 'sequence' && own(e)).map((e) => e.id));

@@ -14,12 +14,14 @@
 // Not here yet: place / park / demote, the pending-change and ready lines
 // (FIL-640), promote on a story sticky (FIL-652).
 
+import { HEADER, UNNAMED_HEADER_NAME } from '../../components/Freeform/corkboard/headerLabel';
+import { lineMoveDiff } from '../../components/Freeform/corkboard/sandboxLineMove';
 import React, { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useLocation, useNavigate, useParams } from 'react-router-dom';
 import { isDemoStory, storyUnknown } from '../../lib/boardRoute';
 import { fetchAuthSession } from 'aws-amplify/auth';
 import { UserContext } from '../../App';
-import { addHuddleToCard, convertCardAltitude, deleteWorldEntry, saveWorldEntry, undoAddHuddleToCard, createCard, deleteCard, restoreCard, tagEventInvolvesCharacter, untagEventInvolvesCharacter, buildCharacterArc, setCharacterDevelopment, type ProjectEntity, listBraindumps, saveFragment, deleteFragment, demoteCard, dismissBadge, rereadHuddle, enqueueExtractionJob, establishWorldEntry, makeSceneFromWorld, getCardLayouts, listProjectEntities, makeHuddleCard, saveStoryFact, updateCardDescription, updateCardNarrativeStatus, updateCardPosition, updateFragment, type ListProjectEntitiesResponse, type NarrativeStatus, type SandboxBadge, type StoryFactKind, undoDemoteCard, undoMakeHuddleCard, deleteStoryFact, updateWorldEntry, updateCardName, LABEL_PALETTE, createArc, updateArc, deleteArc, restoreArc, setSequenceColor, tagEventEvokes, untagEventEvokes, listArcSuggestions, acceptArcSuggestion, dismissArcSuggestion, type ArcSuggestion, tagSequenceContains, untagSequenceContains, saveLabelSet, type LabelSet, type StorySet, tagEventPrecedes, untagEventPrecedes, setCardColor, mergeBoard, peerDiscuss, listStagedQuestions, answerStagedQuestion, type StagedQuestion, listTemplates, applyTemplate, clearTemplate, claimTemplateCard, type SandboxTemplate, setStructuralEdge, deleteStructuralEdge, sandboxPeerPass, sandboxPeerCard, answerPeerQuestion, undoPeerAnswer, type SandboxFragment } from '../../lib/freeformApi';
+import { addHuddleToCard, convertCardAltitude, deleteWorldEntry, saveWorldEntry, undoAddHuddleToCard, createCard, deleteCard, restoreCard, tagEventInvolvesCharacter, untagEventInvolvesCharacter, buildCharacterArc, setCharacterDevelopment, type ProjectEntity, listBraindumps, saveFragment, deleteFragment, demoteCard, dismissBadge, rereadHuddle, enqueueExtractionJob, establishWorldEntry, makeSceneFromWorld, getCardLayouts, listProjectEntities, makeHuddleCard, saveStoryFact, updateCardDescription, updateCardNarrativeStatus, updateCardPosition, updateFragment, type ListProjectEntitiesResponse, type NarrativeStatus, type SandboxBadge, type StoryFactKind, undoDemoteCard, undoMakeHuddleCard, deleteStoryFact, updateWorldEntry, updateCardName, LABEL_PALETTE, createArc, updateArc, deleteArc, restoreArc, setSequenceColor, setSequenceLabel, tagEventEvokes, untagEventEvokes, listArcSuggestions, acceptArcSuggestion, dismissArcSuggestion, type ArcSuggestion, tagSequenceContains, untagSequenceContains, saveLabelSet, type LabelSet, type StorySet, tagEventPrecedes, untagEventPrecedes, setCardColor, mergeBoard, peerDiscuss, listStagedQuestions, answerStagedQuestion, type StagedQuestion, listTemplates, applyTemplate, clearTemplate, claimTemplateCard, type SandboxTemplate, setStructuralEdge, deleteStructuralEdge, sandboxPeerPass, sandboxPeerCard, answerPeerQuestion, undoPeerAnswer, type SandboxFragment } from '../../lib/freeformApi';
 import { AddPick, type Tie } from '../../components/Freeform/corkboard/sandboxFocus';
 import { SandboxCoach, TOUR_TEMPLATE_ID, importTourSteps, markSandboxTourSeen, sandboxTourSeen, sandboxTourSteps, saveTourAt, clearTourAt, resumeTourAt } from '../../components/Freeform/corkboard/sandboxTour';
 import { hasPendingImport, takeImport } from '../../lib/pendingImport';
@@ -48,13 +50,13 @@ import { SHARE_LINKS_ENABLED } from '../../lib/shareLinks';
 // corkboard page only, and /freeform/:id opens the Sandbox since 2026-11-14.
 import { FdxCoworkControl, startFdxCowork } from '../../components/widgets/FdxCoworkControl';
 import { useFdxSync } from '../../components/widgets/useFdxSync';
-import { getFdxSyncSnapshot, notifyFdxJobComplete, remapFdxSyncCard } from '../../lib/fdxSync';
+import { fdxCoworkFileFor, fdxCoworkLockedFor, getFdxSyncSnapshot, notifyFdxJobComplete, remapFdxSyncCard } from '../../lib/fdxSync';
 import { isDesktop } from '../../lib/ipcClient';
 import { playPageWipe } from '../../lib/pageWipe';
 import { acquireStorySession, type StorySessionHandle } from '../../lib/storySession';
 import { badgeHeading, progressLine, worldKindLabel } from '../../components/Freeform/corkboard/sandboxProgress';
 import { beatDrift, beatLine, beatSpots } from '../../components/Freeform/corkboard/sandboxBeats';
-import { connectDiff, placeBeforeDiff } from '../../components/Freeform/corkboard/sandboxConnect';
+import { connectDiff } from '../../components/Freeform/corkboard/sandboxConnect';
 
 /** A beat's colour until the writer picks one (Ben, 2026-11-05). */
 const BEAT_PURPLE = '#5b21b6';
@@ -233,13 +235,16 @@ export default function FreeformSandbox() {
     const own = new Map((data?.entities ?? []).map((e) => [e.id, String((e as any).color ?? '').toLowerCase()]));
     return sequencesInOrder(data?.entities ?? [], data?.edges).map((c) => ({ ...c, color: /^#[0-9a-f]{6}$/.test(own.get(c.id) ?? '') ? own.get(c.id)! : BEAT_PURPLE }));
   }, [data?.entities, data?.edges]);
+  // The grid's order, the writer's: index per scene under order#<id> in the
+  // same saved map as positions (sandbox#order#<id>, x = index).
+  const gridOrder = useMemo(() => Object.entries(saved).filter(([k]) => k.startsWith('order#')).sort((a, b) => a[1].x - b[1].x).map(([k]) => k.slice('order#'.length)), [saved]);
   // CHECKPOINTS: the line with its beats on it; each scene belongs to the
   // beat before it (sandboxBeats.ts beatLine).
   const beatRes = useMemo(() => {
     const pre = data?.edges?.precedes ?? [];
     const scenes = (data?.entities ?? []).filter((e) => !e.deleted_at && e.state === 'parked' && e.type === 'event').map((e) => e.id);
-    return beatLine(seqChips.map((c) => ({ id: c.id, color: c.color, scenes: c.scenes })), scenes, pre, (data?.edges as any)?.cross_precedes ?? []);
-  }, [data?.edges, data?.entities, seqChips]);
+    return beatLine(seqChips.map((c) => ({ id: c.id, color: c.color, scenes: c.scenes })), scenes, pre, (data?.edges as any)?.cross_precedes ?? [], gridOrder);
+  }, [data?.edges, data?.entities, seqChips, gridOrder]);
   const lineLinks = useMemo(() => [...(data?.edges?.precedes ?? []), ...beatRes.links], [data?.edges, beatRes]);
   // A scene the writer sized carries that size too (Ben, 2026-11-05), same key.
   // A scene wears its beat (its id and colour: the bar and the thread); a beat
@@ -392,6 +397,10 @@ export default function FreeformSandbox() {
   const importing = !!importRun && !importRun.done && !importRun.error;
   // The cowork engine, as the board sees it (bound by FdxCoworkControl below).
   const fdx = useFdxSync();
+  // The cowork is ON for this story (connected, even while the watcher waits or
+  // the file went missing): the same per-story check as the lock and the
+  // corkboard. `fdx` re-renders this on every engine emit.
+  const coworkFile = storyId && fdx ? fdxCoworkFileFor(storyId) : null;
   // THE COWORK'S AI JOB: a save that puts three or more new scenes in the file
   // (the first sync of a script, a pasted act) builds the board like an
   // import does, so it gets the same meter, lock and walk. A scene or two
@@ -953,6 +962,10 @@ export default function FreeformSandbox() {
     // Where the card sits now, default spot or dragged (Ben, 2026-11-01).
     const at = where ?? saved[cardId];
     setFocusId((cur) => (cur === cardId ? null : cur));
+    // The card leaves the board at once (FIL-750: a beat turned back sat
+    // there purple until the server answered, and read as not turned back).
+    // If the call fails, the read in the catch below brings it back.
+    setData((cur) => cur ? { ...cur, entities: (cur.entities ?? []).filter((x) => x.id !== cardId), world: (cur.world ?? []).filter((x) => x.id !== cardId) } : cur);
     demoteCard({ projectId: storyId, userId: auth.userId, cardId }, auth.token).then((res) => {
       // The sticky lands where the card was; so does the group it forms with
       // what was added as a card (FIL-718).
@@ -985,19 +998,24 @@ export default function FreeformSandbox() {
   const [showStickies, setShowStickies] = useState(false);
   // The world alone, a column per kind (Ben, 2026-10-15).
   const [worldMode, setWorldMode] = useState(false);
-  // The grid's order, the writer's: index per scene under order#<id> in the
-  // same saved map as positions (sandbox#order#<id>, x = index).
-  const gridOrder = useMemo(() => Object.entries(saved).filter(([k]) => k.startsWith('order#')).sort((a, b) => a[1].x - b[1].x).map(([k]) => k.slice('order#'.length)), [saved]);
+  const gridSavedRef = useRef(saved);
+  gridSavedRef.current = saved;
   const onGridOrder = useCallback((order: string[]) => {
+    // What changed is worked out here, not inside the state update: React
+    // may run that later, and the writes below would then find nothing to
+    // send (FIL-747: the order has to survive a reload).
+    const was = gridSavedRef.current;
     const changed: Array<[string, number]> = [];
-    setSaved((cur) => {
-      const next = { ...cur };
-      order.forEach((id, i) => { const k = `order#${id}`; if (!cur[k] || cur[k].x !== i) { changed.push([id, i]); next[k] = { x: i, y: 0 }; } });
-      return next;
-    });
+    order.forEach((id, i) => { const k = `order#${id}`; if (!was[k] || was[k].x !== i) changed.push([id, i]); });
+    if (!changed.length) return;
+    const patch = Object.fromEntries(changed.map(([id, i]) => [`order#${id}`, { x: i, y: 0 }]));
+    gridSavedRef.current = { ...was, ...patch };
+    setSaved((cur) => ({ ...cur, ...patch }));
     if (!auth || !storyId) return;
     for (const [id, i] of changed) updateCardPosition({ userId: auth.userId, projectId: storyId, cardId: `${LAYOUT_PREFIX}order#${id}`, x: i, y: 0 }, auth.token).catch(() => { /* a convenience */ });
   }, [auth, storyId]);
+  const saveGridOrder = useRef(onGridOrder);
+  saveGridOrder.current = onGridOrder;
   const onReorderScene = useCallback((cardId: string, diff: { remove: Array<{ from: string; to: string }>; add: Array<{ from: string; to: string }> }) => {
     if (!auth || !storyId) return;
     type E = { from: string; to: string };
@@ -1042,7 +1060,7 @@ export default function FreeformSandbox() {
     };
     const e = (data?.entities ?? []).find((x) => x.id === beatId);
     apply(remove, add).then(() => refetch()).catch(() => { refetch().catch(() => {}); });
-    setUndo({ label: `Moved ${e ? cardTitle(e) : 'the beat'}`, run: () => apply(add, remove), redo: () => apply(remove, add) });
+    setUndo({ label: `Moved ${e ? cardTitle(e) : 'the sequence'}`, run: () => apply(add, remove), redo: () => apply(remove, add) });
   }, [auth, storyId, data, refetch]);
   // MOVING ON THE LINE (Scenes grid, sandbox-beats 2026-11-05). A scene or a
   // beat goes exactly where it is dropped in the order the grid SHOWS
@@ -1065,52 +1083,16 @@ export default function FreeformSandbox() {
     const kind = new Map((d?.entities ?? []).map((e) => [e.id, e.type]));
     const isScene = (x: string) => kind.get(x) === 'event';
     const isBeat = (x: string) => kind.get(x) === 'sequence';
-    if (!shown.includes(itemId)) return;
-    const block = carry?.length ? carry : [itemId];
-    const rest = shown.filter((x) => !block.includes(x));
-    const at = Math.max(0, Math.min(rest.length, index));
-    const desired = [...rest.slice(0, at), ...block, ...rest.slice(at)];
-    const pre: E[] = d?.edges?.precedes ?? [];
-    const cross: E[] = (d?.edges as any)?.cross_precedes ?? [];
-    const seqP: E[] = d?.edges?.sequence_precedes ?? [];
     const sceneSet = new Set((d?.entities ?? []).filter((e) => e.type === 'event').map((e) => e.id));
-    const rm: E[] = []; const ad: E[] = [];
-    // The scenes' own links: each moved scene in turn right after the scene
-    // before it (the first after the scene before the drop), worked on a copy
-    // of the links so the net change goes out once.
-    const moving = block.filter(isScene);
-    if (moving.length) {
-      let X: string | undefined; for (let k = at - 1; k >= 0; k--) if (isScene(rest[k])) { X = rest[k]; break; }
-      let Y: string | undefined; for (let k = at; k < rest.length; k++) if (isScene(rest[k])) { Y = rest[k]; break; }
-      const inScenes = (p: E) => sceneSet.has(p.from) && sceneSet.has(p.to);
-      const start = pre.filter(inScenes);
-      let cur = start;
-      let prev = X;
-      for (const s of moving) {
-        const diff = prev ? connectDiff(cur, prev, s, sceneSet) : Y ? placeBeforeDiff(cur, s, Y, sceneSet) : null;
-        if (diff) { const gone = new Set(diff.remove.map(key)); cur = [...cur.filter((p) => !gone.has(key(p))), ...diff.add]; }
-        prev = s;
-      }
-      const was = new Set(start.map(key)), now = new Set(cur.map(key));
-      rm.push(...start.filter((p) => !now.has(key(p)))); ad.push(...cur.filter((p) => !was.has(key(p))));
-    }
-    // Every beat pinned where it sits in the new order.
-    const beats = desired.filter(isBeat);
-    desired.forEach((b, k) => {
-      if (!isBeat(b)) return;
-      let nY: string | undefined; for (let q = k + 1; q < desired.length; q++) if (isScene(desired[q])) { nY = desired[q]; break; }
-      let pX: string | undefined; for (let q = k - 1; q >= 0; q--) if (isScene(desired[q])) { pX = desired[q]; break; }
-      const w: E | null = nY ? { from: b, to: nY } : pX ? { from: pX, to: b } : null;
-      const cur = cross.filter((c) => (c.from === b && sceneSet.has(c.to)) || (c.to === b && sceneSet.has(c.from)));
-      for (const c of cur) if (!w || key(c) !== key(w)) rm.push(c);
-      if (w && !cur.some((c) => key(c) === key(w))) ad.push(w);
-    });
-    // Beats side by side keep this order: the beat chain follows it.
-    const beatSet = new Set(beats);
-    const chainNow = seqP.filter((p) => beatSet.has(p.from) && beatSet.has(p.to));
-    const chainWant = beats.slice(1).map((to, i) => ({ from: beats[i], to }));
-    for (const c of chainNow) if (!chainWant.some((w) => key(w) === key(c))) rm.push(c);
-    for (const w of chainWant) if (!chainNow.some((c) => key(c) === key(w))) ad.push(w);
+    // The links to change (sandboxLineMove.ts, tested there).
+    const diff = lineMoveDiff({ itemId, index, shown, carry, isScene, isBeat, sceneSet,
+      precedes: d?.edges?.precedes ?? [], cross: (d?.edges as any)?.cross_precedes ?? [], seqPrecedes: d?.edges?.sequence_precedes ?? [] });
+    if (!diff) return;
+    // The order the writer just made is kept as well (FIL-747): scenes made
+    // by hand have no links, so the links alone left them free to drift on
+    // every move; the saved order holds them where they were dropped.
+    saveGridOrder.current(diff.desired);
+    const rm: E[] = diff.remove; const ad: E[] = diff.add;
     if (!rm.length && !ad.length) return;
     const bucket = (p: E) => (isBeat(p.from) && isBeat(p.to) ? 'seq' : isBeat(p.from) || isBeat(p.to) ? 'cross' : 'pre');
     const apply = (r: E[], a: E[]) => {
@@ -1132,7 +1114,7 @@ export default function FreeformSandbox() {
     };
     const e = (d?.entities ?? []).find((x) => x.id === itemId);
     apply(rm, ad).catch(() => {});
-    setUndo({ label: `Moved ${e ? cardTitle(e) : 'the card'}`, run: () => apply(ad, rm), redo: () => apply(rm, ad) });
+    setUndo({ label: `Moved ${e ? cardTitle(e) : 'the card'}`, run: () => { saveGridOrder.current(shown); return apply(ad, rm); }, redo: () => { saveGridOrder.current(diff.desired); return apply(rm, ad); } });
   }, [auth, storyId, refetch]);
   // CARD COLOUR (2026-10-09): picked on the card, named later in the legend,
   // filtered additively. (The Cast lens was dropped the same day: not needed.)
@@ -1181,7 +1163,15 @@ export default function FreeformSandbox() {
   // Subplots until the writer picks another set here (Ben, 2026-11-14: it
   // kept opening on the custom labels, the corkboard's paint set).
   const shownSet = shownPick && sets.some((x) => x.id === shownPick) ? shownPick : SUBPLOTS_SET;
-  const paintSet = shownSet === SUBPLOTS_SET || shownSet === CHARACTERS_SET ? 'none' : shownSet;
+  // A CARD'S OWN COLOR (Ben, 2026-12-14: "a right click to change the color of
+  // the card itself like we have for the stickies"). With Subplots or
+  // Characters shown, those ride the card's left edge, so the frame is free:
+  // it wears the color the writer gave the card by hand (the first set, the
+  // one the right-click palette writes). A set of the writer's own, shown,
+  // still colors the frame its own way.
+  const builtInSet = shownSet === SUBPLOTS_SET || shownSet === CHARACTERS_SET || shownSet === SEQUENCES_SET;
+  const cardColorSet = builtInSet ? MAIN_SET : shownSet;
+  const paintSet = shownSet === SUBPLOTS_SET || shownSet === CHARACTERS_SET ? MAIN_SET : shownSet;
   const shown = sets.find((x) => x.id === shownSet) ?? sets[0];
   const [colorFilter, setColorFilter] = useState<Set<string>>(() => new Set());
   useEffect(() => { setColorFilter(new Set()); }, [shownSet]);
@@ -1192,12 +1182,12 @@ export default function FreeformSandbox() {
   // informative as to what those are").
   const setHint = (id: string) => (id === SEQUENCES_SET ? 'Chronological sections of your story.'
     : id === SUBPLOTS_SET ? 'Arcs that develop across your story.'
-      : id === CHARACTERS_SET ? 'The characters you follow, as dots on their scenes.'
+      : id === CHARACTERS_SET ? 'The characters you follow, on the edge of their scenes.'
       : 'Your own colors and names for scenes.');
   const setChoices = useMemo(() => sets.map((x) => ({ id: x.id, name: x.dimension, hint: setHint(x.id), colors: x.id === SEQUENCES_SET ? seqChips.map((c) => c.color) : x.id === SUBPLOTS_SET ? subChips.map((c) => c.color) : x.id === CHARACTERS_SET ? charChips.map((c) => c.color) : [...colorCounts(parkedHere, x.id).keys()] })), [sets, parkedHere, seqChips, subChips, charChips]);
   const onSetColor = useCallback((cardId: string, color: string) => {
     if (!auth || !storyId) return;
-    const setId = shownSet;
+    const setId = cardColorSet;
     setData((cur) => cur ? { ...cur, entities: (cur.entities ?? []).map((e) => {
       if (e.id !== cardId) return e;
       if (setId === MAIN_SET) return { ...e, card_color: color || undefined };
@@ -1206,7 +1196,7 @@ export default function FreeformSandbox() {
       return { ...e, set_colors: m } as ProjectEntity;
     }) } : cur);
     afterCreate(cardId).then(() => setCardColor({ projectId: storyId, userId: auth.userId, cardId, color, ...(setId === MAIN_SET ? {} : { setId }) }, auth.token)).then(() => refetch()).catch(() => { refetch().catch(() => {}); });
-  }, [auth, storyId, refetch, afterCreate, shownSet]);
+  }, [auth, storyId, refetch, afterCreate, cardColorSet]);
   const saveNames = useCallback(async (next: LabelSet, which?: string) => {
     if (!auth || !storyId) return;
     const setId = which ?? shownSet;
@@ -1433,6 +1423,12 @@ export default function FreeformSandbox() {
   }, [data?.entities]);
   const startImport = useCallback(async (file: File) => {
     if (!auth || !storyId || importing) return;
+    // A coworked story's screenplay IS the cowork file: a second script
+    // imported here would mint its own scenes and pages next to the file's.
+    if (coworkFile) {
+      setNotice(`This story is coworking with ${coworkFile}, so its screenplay comes from that file. Stop the cowork (in its window, bottom left) to import another script.`);
+      return;
+    }
     setNewOpen(false); setDockOpen(false); setDraft(null); setWritingId(null);
     const name = file.name;
     setImportRun({ name, startedAt: Date.now(), phase: 'file' });
@@ -1448,7 +1444,7 @@ export default function FreeformSandbox() {
     } catch (e: any) {
       setImportRun((r) => ({ ...(r ?? { name, startedAt: Date.now(), phase: 'file' }), error: e?.message ?? String(e) }));
     }
-  }, [auth, storyId, importing, setImportRun, refetch]);
+  }, [auth, storyId, importing, setImportRun, refetch, coworkFile]);
   // Following it: the backend's phase over the socket, the board read every
   // few seconds (cards land as they are written), done on the job's marker.
   useEffect(() => {
@@ -1695,6 +1691,13 @@ export default function FreeformSandbox() {
     let Y: string | undefined; if (j >= 0) for (let k = j; k < line.length; k++) if (kind.get(line[k]) === 'event') { Y = line[k]; break; }
     const id = makeCard('scene', at, true);
     if (!id) return;
+    // Its place in the writer's order too (FIL-747): right after what it was
+    // added after, so scenes with no links cannot slip in ahead of it.
+    {
+      const base = gridOrder.includes(fromId) ? gridOrder : line;
+      const k = base.indexOf(fromId);
+      if (k >= 0) saveGridOrder.current([...base.slice(0, k + 1), id, ...base.slice(k + 1)]);
+    }
     // What it lands on steps clear of it, like any new card (Ben, 2026-11-05).
     clearAround(id);
     // Every link to change, scenes' and beats' alike, as one step.
@@ -1729,7 +1732,7 @@ export default function FreeformSandbox() {
         run: () => apply(ad, rm).then(() => deleteCard({ cardId: id, projectId: storyId }, auth.token)),
         redo: () => restoreCard({ cardId: id, projectId: storyId }, auth.token).then(() => apply(rm, ad)) });
     }).catch(() => {});
-  }, [auth, storyId, beatRes, data, makeCard, refetch, clearAround]);
+  }, [auth, storyId, beatRes, data, makeCard, refetch, clearAround, gridOrder]);
   // ADD A SCENE TO A BEAT (Ben, 2026-11-05: "an easy way to add a scene to an
   // empty beat"): at the end of its stretch, its first when it has none; it
   // opens to be named. On the board it lands beside the beat's last card.
@@ -2018,6 +2021,15 @@ export default function FreeformSandbox() {
     }
     return undefined;
   }, [openSub, openChar, openSeq, openColor, parkedHere, shownSet, toggleSeqScene, toggleSubScene, toggleCastScene, onSetColor, closeStrip]);
+  // The pill the pointer is on in the strip: its scenes stay lit, the others
+  // fade, so a pill and its marks on the cards read as one thing (FIL-743).
+  const [stripHover, setStripHover] = useState<string | null>(null);
+  useEffect(() => { setStripHover(null); }, [shownSet, stripOpen]);
+  const hoverLit = useMemo(() => {
+    if (!stripHover || stripOpen) return undefined;
+    const c = (shownSet === CHARACTERS_SET ? charChips : shownSet === SUBPLOTS_SET ? subChips : []).find((x) => x.id === stripHover);
+    return c ? new Set(c.scenes.map((x) => x.id)) : undefined;
+  }, [stripHover, stripOpen, shownSet, charChips, subChips]);
   const sceneDots = useMemo(() => {
     if (shownSet !== SUBPLOTS_SET && shownSet !== CHARACTERS_SET) return undefined;
     const m = new Map<string, string[]>();
@@ -2159,13 +2171,13 @@ export default function FreeformSandbox() {
       const cur = seqChips.find((c) => c.id === id)?.color;
       return (
         <div style={{ marginTop: 10, display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-          <button type="button" data-beat-add-scene onClick={() => addSceneToBeat(id)} title="A new scene at the end of this beat"
+          <button type="button" data-beat-add-scene onClick={() => addSceneToBeat(id)} title="A new scene at the end of this sequence"
             style={{ font: 'inherit', fontSize: 12, fontWeight: 600, padding: '4px 12px', borderRadius: 999, cursor: 'pointer', border: `1px solid ${dark ? '#3a3a42' : '#ddd8cc'}`, background: 'transparent', color: dark ? '#e8e8ec' : '#1d2230', display: 'inline-flex', alignItems: 'center', gap: 5 }}>
             <span aria-hidden style={{ fontSize: 14, lineHeight: 1 }}>+</span>Add a scene
           </button>
           <span data-beat-colors style={{ display: 'inline-flex', gap: 5, alignItems: 'center' }}>
             {[BEAT_PURPLE, ...LABEL_PALETTE.filter((c) => c !== BEAT_PURPLE)].map((c) => (
-              <button key={c} type="button" aria-label="Beat color" title="Color this beat" onClick={() => onBeatColor(id, c)}
+              <button key={c} type="button" aria-label="Sequence color" title="Color this sequence" onClick={() => onBeatColor(id, c)}
                 style={{ width: 16, height: 16, borderRadius: '50%', padding: 0, cursor: 'pointer', background: c, border: cur === c ? `2px solid ${dark ? '#fff' : '#1d2230'}` : '1px solid rgba(0,0,0,.15)' }} />
             ))}
           </span>
@@ -2186,8 +2198,8 @@ export default function FreeformSandbox() {
   useEffect(() => { if ((landingSeq || stripOpen) && stripHidden) setStripHidden(false); }, [landingSeq, stripOpen, stripHidden, setStripHidden]);
   const seqName = useCallback(() => {
     const taken = new Set((dataRef.current?.entities ?? []).filter((e) => !e.deleted_at).map((e) => String((e as any).working_title || (e as any).working_name || '')));
-    let n = 1; let name = 'Unnamed beat';
-    while (taken.has(name)) name = `Unnamed beat ${++n}`;
+    let n = 1; let name = UNNAMED_HEADER_NAME;
+    while (taken.has(name)) name = `${UNNAMED_HEADER_NAME} ${++n}`;
     return name;
   }, []);
   const raiseToSequence = useCallback(async (cardId: string, name: string) => {
@@ -2214,9 +2226,9 @@ export default function FreeformSandbox() {
       await refetch();
       // A beat lands on the board (sandbox-beats); it opens as its card, the words ready to write.
       onFocusChange(id);
-      setUndo({ label: 'Made a beat', run: () => deleteCard({ cardId: id, projectId: storyId }, auth.token), redo: () => restoreCard({ cardId: id, projectId: storyId }, auth.token), key: `made:${id}` });
+      setUndo({ label: 'Made a sequence', run: () => deleteCard({ cardId: id, projectId: storyId }, auth.token), redo: () => restoreCard({ cardId: id, projectId: storyId }, auth.token), key: `made:${id}` });
     } catch (e: any) {
-      setNotice(`The beat was not made: ${e?.message ?? e}`);
+      setNotice(`The sequence was not made: ${e?.message ?? e}`);
       refetch().catch(() => {});
     }
   }, [auth, storyId, seqName, raiseToSequence, refetch, onFocusChange]);
@@ -2242,9 +2254,9 @@ export default function FreeformSandbox() {
       onMove(id, at);
       onMoveInLine(id, i + 1, [...before, id]);
       onFocusChange(id);
-      setUndo({ label: 'Added a beat', run: () => deleteCard({ cardId: id, projectId: storyId }, auth.token), redo: () => restoreCard({ cardId: id, projectId: storyId }, auth.token), key: `made:${id}` });
+      setUndo({ label: 'Added a sequence', run: () => deleteCard({ cardId: id, projectId: storyId }, auth.token), redo: () => restoreCard({ cardId: id, projectId: storyId }, auth.token), key: `made:${id}` });
     } catch (e: any) {
-      setNotice(`The beat was not made: ${e?.message ?? e}`);
+      setNotice(`The sequence was not made: ${e?.message ?? e}`);
       refetch().catch(() => {});
     } finally {
       driftHold.current -= 1;
@@ -2263,7 +2275,7 @@ export default function FreeformSandbox() {
       const id = await raiseToSequence(cardId, name);
       await refetch();
       showSequence(id);
-      setUndo({ label: `Made ${name} a beat`, run: async () => {
+      setUndo({ label: `Made ${name} a sequence`, run: async () => {
         const back = await convertCardAltitude({ projectId: storyId, userId: auth.userId, cardId: id, to: 'event' }, auth.token);
         if (was) onMove(back.toId, was);
       }, key: `seq:${id}` });
@@ -2272,6 +2284,17 @@ export default function FreeformSandbox() {
       refetch().catch(() => {});
     }
   }, [auth, storyId, afterCreate, seqName, raiseToSequence, refetch, showSequence, onMove, positions]);
+  // WHAT A HEADER IS CALLED (FIL-738; Ben, 2026-12-14): the word from its
+  // right-click menu, shown at once and kept on the header. '' is the default.
+  const onHeaderWord = useCallback((seqId: string, word: string) => {
+    if (!auth || !storyId) return;
+    const was = String(((dataRef.current?.entities ?? []).find((e) => e.id === seqId) as any)?.header_label ?? '');
+    if (was === word) return;
+    const paint = (w: string) => setData((cur) => cur ? { ...cur, entities: (cur.entities ?? []).map((e) => (e.id === seqId ? ({ ...e, header_label: w || undefined } as ProjectEntity) : e)) } : cur);
+    const write = (w: string) => { paint(w); return setSequenceLabel({ projectId: storyId, sequenceId: seqId, label: w }, auth.token).then(() => refetch()); };
+    write(word).catch((e: any) => { paint(was); setNotice(`The name was not saved: ${e?.message ?? e}`); });
+    setUndo({ label: word ? `Called it ${word}` : 'Back to the default name', run: () => write(was), redo: () => write(word) });
+  }, [auth, storyId, refetch]);
   const onSequenceToScene = useCallback(async (seqId: string) => {
     if (!auth || !storyId) return;
     try {
@@ -2331,7 +2354,7 @@ export default function FreeformSandbox() {
     // A grouped sticky has no spot of its own: the card takes its group's.
     const pinnedAt = f.attachedTo ? positions[f.attachedTo] : undefined;
     const pos = positions[stickyId] ?? (f.clusterId ? positions[`group:${f.clusterId}`] : undefined) ?? (pinnedAt ? { x: pinnedAt.x + 324, y: pinnedAt.y } : undefined) ?? spotFor(cardSize(kind === 'character' ? 'character' : 'event'));
-    const word = kind === 'world' ? 'a World card' : kind === 'sequence' ? 'a beat' : `a ${kind}`;
+    const word = kind === 'world' ? 'a World card' : kind === 'sequence' ? 'a sequence' : `a ${kind}`;
     const rest = () => setData((cur) => cur ? { ...cur, fragments: (cur.fragments ?? []).map((x) => (x.id === stickyId ? { ...x, open: false } : x)) } : cur);
     const failed = (e: any, dropId?: string) => {
       if (dropId) { optimistic.current.delete(dropId); setData((cur) => cur ? { ...cur, entities: (cur.entities ?? []).filter((x) => x.id !== dropId), fragments: (cur.fragments ?? []).map((x) => (x.id === stickyId ? f : x)) } : cur); }
@@ -3226,7 +3249,7 @@ export default function FreeformSandbox() {
                   <div aria-hidden onClick={() => setNewOpen(false)} style={{ position: 'fixed', inset: 0, zIndex: 150 }} />
                   <div role="menu" data-new-menu style={{ position: 'absolute', top: 'calc(100% + 6px)', left: 0, zIndex: 151, minWidth: 180, padding: 4, borderRadius: 9, background: dark ? '#1a1a1e' : '#fff', border: `1px solid ${dark ? '#2e2e35' : '#e6e0d2'}`, boxShadow: '0 12px 32px rgba(0,0,0,.25)', fontFamily: 'system-ui, sans-serif' }}>
                     {/* One short tip per kind, beside the menu like the strip's set menu (2026-11-05; draft copy). */}
-                    {([['scene', 'Scene', '#3b82f6', 'A moment that happens on screen.'], ['character', 'Character', '#d4a24c', 'Someone in your story.'], ['sequence', 'Beat', BEAT_PURPLE, 'A step in your story, bigger than a scene.'], ['subplot', 'Subplot', '#b91c1c', 'Arcs that develop across your story.'], ['sticky', 'Sticky', '#e9bf89', 'A loose note or idea.'], ['dialogue', 'Line of dialogue', '#9cbcf0', 'Something a character says.']] as const).map(([k, label, c, tipText]) => (
+                    {([['scene', 'Scene', '#3b82f6', 'A moment that happens on screen.'], ['character', 'Character', '#d4a24c', 'Someone in your story.'], ['sequence', HEADER.one, BEAT_PURPLE, 'A step in your story, bigger than a scene.'], ['subplot', 'Subplot', '#b91c1c', 'Arcs that develop across your story.'], ['sticky', 'Sticky', '#e9bf89', 'A loose note or idea.'], ['dialogue', 'Line of dialogue', '#9cbcf0', 'Something a character says.']] as const).map(([k, label, c, tipText]) => (
                       <button key={k} type="button" role="menuitem" data-new-kind={k} onClick={() => { setNewTip(null); if (k === 'scene' || k === 'character') makeCard(k); else if (k === 'sequence') void makeSequence(); else if (k === 'subplot') void makeSubplot(); else openDraft(k); }}
                         style={{ display: 'flex', alignItems: 'center', gap: 9, width: '100%', textAlign: 'left', font: 'inherit', fontSize: 13, padding: '7px 10px', borderRadius: 6, border: 'none', background: 'transparent', color: dark ? '#e6e6ea' : '#1d2230', cursor: 'pointer' }}
                         onMouseEnter={(e) => { e.currentTarget.style.background = dark ? '#26262c' : '#f6f2ea'; setNewTip({ text: tipText, top: e.currentTarget.offsetTop }); }} onMouseLeave={(e) => { e.currentTarget.style.background = 'transparent'; setNewTip((t) => (t?.text === tipText ? null : t)); }}
@@ -3271,11 +3294,13 @@ export default function FreeformSandbox() {
               tourId="sbx-import"
               label={importing ? 'Importing…' : 'Import script'}
               icon={<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2.2} strokeLinecap="round" strokeLinejoin="round" aria-hidden style={{ display: 'block' }}><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z" /><path d="M14 2v6h6" /><path d="M12 18v-6" /><path d="m9 15 3-3 3 3" /></svg>}
-              onClick={() => { if (!importing) scriptInputRef.current?.click(); }}
-              disabled={importing}
+              onClick={() => { if (!importing && !coworkFile) scriptInputRef.current?.click(); }}
+              disabled={importing || !!coworkFile}
               accent="#db4b13"
               large
-              title="Import a screenplay: PDF, Final Draft, Fade In or Fountain. The board builds itself from it."
+              title={coworkFile
+                ? `The screenplay comes from ${coworkFile} while the cowork is on. Stop the cowork to import another script.`
+                : 'Import a screenplay: PDF, Final Draft, Fade In or Fountain. The board builds itself from it.'}
             />
             {/* THE COWORK (desktop): a Final Draft or Fountain file kept in step
                 with this board, every save a per-scene save + extraction. Once
@@ -3292,7 +3317,7 @@ export default function FreeformSandbox() {
                 accent="#db4b13"
                 large
                 title={fdx.active
-                  ? `Coworking with ${fdx.fileName ?? 'a screenplay file'}. Sync now and stop live in the cowork window, bottom left.`
+                  ? `Coworking with ${fdx.fileName ?? 'a screenplay file'}.${storyId && fdxCoworkLockedFor(storyId) ? ' The screenplay follows the file, so rearranging cards here does not change it.' : ' Script editing is unlocked, so card order shapes the screenplay again.'} Sync now and stop live in the cowork window, bottom left.`
                   : 'Cowork with a Final Draft (.fdx) or Fountain (.fountain) file: every save becomes a per-scene save + extraction on this board, like the script editor\'s auto-sync'}
               />
             )}
@@ -3329,7 +3354,7 @@ export default function FreeformSandbox() {
                   const on = scenesLayout === k;
                   return (
                     <button key={k} type="button" data-scenes-layout-pick={k} aria-pressed={on} onClick={() => setScenesLayout(k)}
-                      title={k === 'grid' ? 'Cards in rows, in story order.' : k === 'columns' ? 'A column per beat, its scenes stacked under it. Drag a beat to move its column.' : 'One track, left to right, beats as bands over their scenes.'}
+                      title={k === 'grid' ? 'Cards in rows, in story order.' : k === 'columns' ? 'A column per sequence, its scenes stacked under it. Drag a sequence to move its column.' : 'One track, left to right, sequences as bands over their scenes.'}
                       style={{ font: 'inherit', fontFamily: 'system-ui, sans-serif', fontSize: 12, fontWeight: 600, height: 22, padding: '0 10px', borderRadius: 6, cursor: 'pointer', border: 'none',
                         background: on ? (dark ? '#16161a' : '#fff') : 'transparent',
                         color: on ? (dark ? '#e6e6ea' : '#1d2230') : (dark ? 'rgba(22,22,26,.62)' : 'rgba(255,255,255,.7)'),
@@ -3340,7 +3365,7 @@ export default function FreeformSandbox() {
                 })}
               </span>
                 ),
-                title: "Your scenes and beats in story order. Drag a card to put it in order." },
+                title: "Your scenes and sequences in story order. Drag a card to put it in order." },
               { id: 'characters', label: 'Characters', tourId: 'sbx-characters', icon: <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" xmlns="http://www.w3.org/2000/svg" style={{ display: 'block' }}><circle cx="12" cy="12" r="2.5" /><circle cx="5" cy="6" r="2" /><circle cx="19" cy="6" r="2" /><circle cx="5" cy="18" r="2" /><circle cx="19" cy="18" r="2" /><path d="M7 7.2 10 10.5M17 7.2 14 10.5M7 16.8 10 13.5M17 16.8 14 13.5" /></svg>, onClick: () => { setFocusId(null); setWritingId(null); setScenesMode(false); setWorldMode(false); setCharactersMode((v) => !v); }, active: charactersMode,
                 title: "The characters alone: the most connected in the middle, every tie a labelled line. Drag a character to move it, or onto another to tie them; click a label to change it, a card to open it." },
               { id: 'world', label: 'World', tourId: 'sbx-world', icon: <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" xmlns="http://www.w3.org/2000/svg" style={{ display: 'block' }}><circle cx="12" cy="12" r="10" /><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20" /><path d="M2 12h20" /></svg>, onClick: () => { setFocusId(null); setWritingId(null); setScenesMode(false); setCharactersMode(false); setShowStickies(false); setWorldMode((v) => !v); }, active: worldMode,
@@ -3411,7 +3436,7 @@ export default function FreeformSandbox() {
           {!stripHidden && !dockOpen && (
             <div {...(importing ? ({ inert: '', 'data-import-lock': '' } as any) : null)} style={{ opacity: importing ? 0.55 : 1, padding: '0 10px 6px', background: dark ? '#141417' : '#fff', border: dark ? '1px solid #26262b' : '1px solid #ece5d7', borderTop: 'none', borderRadius: dockOpen ? 0 : '0 0 10px 10px', marginTop: -1 }}>
               {shownSet === SUBPLOTS_SET ? (
-                <SubplotStrip chips={subChips} suggestions={suggChips} dark={dark} openId={stripOpen} landing={landingSeq}
+                <SubplotStrip chips={subChips} suggestions={suggChips} dark={dark} openId={stripOpen} landing={landingSeq} onHover={setStripHover}
                   onOpen={onStripPill} onNew={() => { void makeSubplot(); }}
                   switcher={<SetSwitcher sets={setChoices} current={shownSet} dark={dark} onPick={setShownPick} onNew={() => { void onNewSet(); }} onRemove={(id) => { void onRemoveSet(id); }} onRename={onRenameSet} />}
                   renderOpen={(c) => c.suggestionId
@@ -3435,7 +3460,7 @@ export default function FreeformSandbox() {
                         hint="Click scenes on the board to add or take them out." hintStrong
                         actions={<Tip label="Delete this subplot (click twice). Its scenes stay; Undo brings it back." dark={dark}><TrashButton dark={dark} noTitle label="subplot" testId="subplot-delete" onConfirm={() => onDeleteSubplot(c.id)} /></Tip>} />} />
               ) : shownSet === CHARACTERS_SET ? (
-                <SubplotStrip chips={charChips} suggestions={[]} dark={dark} openId={stripOpen} landing={landingSeq}
+                <SubplotStrip chips={charChips} suggestions={[]} dark={dark} openId={stripOpen} landing={landingSeq} onHover={setStripHover}
                   onOpen={onStripPill}
                   newSlot={(() => {
                     // WHO TO FOLLOW: the story's characters not followed yet.
@@ -3451,7 +3476,7 @@ export default function FreeformSandbox() {
                     <StripCard kicker={`Character · ${scenesWord(c.scenes.length)}`} name={c.name} words={subplotPath(c)} color={c.color} dark={dark}
                       onOpenCard={() => { setScenesMode(false); setCharactersMode(false); setWorldMode(false); setFocusSlide('scenes'); onFocusChange(c.id); }} onClose={() => setStripOpen(null)}
                       openTip={`Open ${c.name}'s card: their scenes in order, with a note and a turn on each`}
-                      headAction={<Tip label={`Stop following ${c.name}: their dots leave the scenes. ${c.name} and the scenes stay.`} dark={dark}>
+                      headAction={<Tip label={`Stop following ${c.name}: their color leaves the scenes. ${c.name} and the scenes stay.`} dark={dark}>
                         <button type="button" data-unfollow onClick={() => { setStripOpen(null); setFollow(c.id, '', 'Stopped following them'); }}
                           style={{ font: 'inherit', fontSize: 11, fontWeight: 600, padding: '1px 8px', borderRadius: 999, cursor: 'pointer', border: `1px solid ${dark ? '#3a3a42' : '#ddd8cc'}`, background: 'transparent', color: dark ? '#a8a8b2' : '#7a7466', whiteSpace: 'nowrap' }}>Unfollow</button>
                       </Tip>}
@@ -3620,14 +3645,17 @@ export default function FreeformSandbox() {
             gridOrder={gridOrder}
             onGridOrder={onGridOrder}
             colorFilter={colorFilter}
-            labelSet={shown}
-            onSetColor={shownSet === SEQUENCES_SET || shownSet === SUBPLOTS_SET ? undefined : onSetColor}
+            labelSet={sets.find((x) => x.id === cardColorSet) ?? shown}
+            onSetColor={onSetColor}
             onToSequence={(id) => { void onToSequence(id); }}
+            onToScene={(id) => { void onSequenceToScene(id); }}
+            onHeaderWord={onHeaderWord}
             stripPick={focusId ? undefined : stripPick}
             sceneDots={sceneDots}
+            hoverLit={hoverLit}
             focusExtra={focusExtra}
             scenePlace={scenePlace}
-            colorSetId={shownSet}
+            colorSetId={cardColorSet}
             paintSetId={paintSet}
             editor={writingId ? <FreeformScript key={writingId} embedded={{ sceneId: writingId, theme, onClose: closeWriting, onOpenCard: (cid) => { closeWriting(); setFocusId(cid); } }} /> : null}
             allEntities={data.entities ?? []}

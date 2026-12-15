@@ -15,6 +15,7 @@
 //
 // Vocabulary (anchor section 14): card, sticky, world, scene, character.
 
+import { HEADER, headerKicker, UNNAMED_HEADER } from './headerLabel';
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { InlineText } from './inlineText';
@@ -121,7 +122,7 @@ export type FocusContext = {
 };
 
 // A sequence is a beat on the sandbox now (sandbox-beats, 2026-11-05).
-const kickerOf = (e: ProjectEntity) => (e.type === 'event' ? 'Scene' : e.type === 'arc' ? 'Subplot' : e.type === 'sequence' ? 'Beat' : e.type.charAt(0).toUpperCase() + e.type.slice(1));
+const kickerOf = (e: ProjectEntity) => (e.type === 'event' ? 'Scene' : e.type === 'arc' ? 'Subplot' : e.type === 'sequence' ? headerKicker(e as any) : e.type.charAt(0).toUpperCase() + e.type.slice(1));
 const colorOf = (e: ProjectEntity) => getEntityColor(e.type as any) || '#888';
 
 /** The slides for a focused item. Stickies always first (anchor: fragments
@@ -284,7 +285,7 @@ function Act({ label, color, tint, onClick, on, pressed, count, testAttr, wide, 
 /** "a, b and c". */
 const listOf = (xs: string[]) => (xs.length < 2 ? xs.join('') : `${xs.slice(0, -1).join(', ')} and ${xs[xs.length - 1]}`);
 
-export function FocusCard({ subject, dark, onDumpInto, aimed, onAskPeer, peerBusy = false, peerAsked = false, peerRead, onDemote, demoteLoses = [], onToSequence, extra, onAddSticky, onAddLine, onDelete, autoFocusTitle = false, onEditBody, onEditTitle, editor, color: colorProp, stripColor, margins, onToggleMargin, kindPick, onClose }: {
+export function FocusCard({ onMore, subject, dark, onDumpInto, aimed, onAskPeer, peerBusy = false, peerAsked = false, peerRead, onDemote, demoteLoses = [], onToSequence, extra, onAddSticky, onAddLine, onDelete, autoFocusTitle = false, onEditBody, onEditTitle, editor, color: colorProp, stripColor, margins, onToggleMargin, kindPick, onClose }: {
   /** A sequence's or subplot's colour in the strip: the opened card wears it (Ben, 2026-11-05). */
   stripColor?: string;
   /** The Peer pill's ask (2026-10-20), on the card itself: a read and a few questions about it. */
@@ -304,6 +305,11 @@ export function FocusCard({ subject, dark, onDumpInto, aimed, onAskPeer, peerBus
   onEditBody?: (text: string) => void | Promise<void>;
   /** The title, the same way. */
   onEditTitle?: (text: string) => void | Promise<void>;
+  /** ONE MENU FOR THE REST (Ben, 2026-12-14: "button fatigue"): with this,
+   *  Turn into and Delete leave the header for a ... menu, opened at the
+   *  point given. The board draws the menu (the same one a right-click on
+   *  the card opens). */
+  onMore?: (at: { x: number; y: number }) => void;
   /** Card colour (2026-10-09): the names per colour and the pick, on a scene. */
   color?: { set: LabelSet | undefined; onPick: (color: string) => void;
     /** FIL-707: the card's colour in the set the strip shows (the dot) and in the set that paints (the frame). Absent = the first set. */
@@ -340,11 +346,24 @@ export function FocusCard({ subject, dark, onDumpInto, aimed, onAskPeer, peerBus
 }) {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose(); };
+    // DONE FROM THE KEYBOARD (FIL-743, Luisa: "the only way out is clicking
+    // outside"): Cmd or Ctrl + Enter saves what is being typed and closes the
+    // card, from the title or the telling. Caught on the way down, since the
+    // text fields keep their own keys to themselves. Not while the scene's
+    // pages are open in the card: Enter belongs to the script there.
+    const onDone = (e: KeyboardEvent) => {
+      if (e.key !== 'Enter' || !(e.metaKey || e.ctrlKey) || e.shiftKey || e.altKey || editor) return;
+      e.preventDefault(); e.stopPropagation();
+      (document.activeElement as HTMLElement | null)?.blur?.();
+      onClose();
+    };
     window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [onClose]);
+    window.addEventListener('keydown', onDone, true);
+    return () => { window.removeEventListener('keydown', onKey); window.removeEventListener('keydown', onDone, true); };
+  }, [onClose, editor]);
 
   const [askDemote, setAskDemote] = useState(false);
+  const moreRef = useRef<HTMLSpanElement | null>(null);
   const isWorld = subject.kind === 'world';
   const base = isWorld ? WORLD_GREEN : colorOf(subject.entity);
   // An opened world entry is its sage strip, larger (Ben, 2026-10-22).
@@ -361,6 +380,11 @@ export function FocusCard({ subject, dark, onDumpInto, aimed, onAskPeer, peerBus
   const lineC = dark ? '#9cbcf0' : '#3a68b0';
   const stickyC = dark ? '#e9bf89' : '#b8891c';
   const isScene = !isWorld && (subject.entity.type === 'event' || subject.entity.type === 'sequence');
+  // A BEAT NOBODY HAS NAMED (FIL-750): it is minted under a stand-in name
+  // ("Unnamed beat", numbered). On its card that reads as an empty title
+  // waiting to be typed, the caret already in it, like a new scene.
+  const isBeat = !isWorld && subject.entity.type === 'sequence';
+  const unnamedBeat = isBeat && !!onEditTitle && UNNAMED_HEADER.test(title.trim());
   // A new card: Enter on its name goes on to its telling (not a click away).
   const cardRef = useRef<HTMLDivElement | null>(null);
   const enterOnTitle = useRef(false);
@@ -418,9 +442,17 @@ export function FocusCard({ subject, dark, onDumpInto, aimed, onAskPeer, peerBus
               {onAddLine && <Act label={subject.kind === 'card' && subject.entity.type === 'character' ? 'Add a line they say' : 'Add a line of dialogue'} color={lineC} tint={tint(lineC)} onClick={onAddLine} testAttr="data-add-line"><IconLine /></Act>}
               {onDumpInto && <Act label={aimed ? 'Dumping into this card' : 'Braindump into this card'} color="#ff6b35" tint={tint('#ff6b35')} onClick={onDumpInto} on={aimed} testAttr="data-dump-into"><BraindumpIcon size={16} /></Act>}
               {onAskPeer && <Act label={peerBusy ? 'The Peer is reading this card' : peerAsked ? 'Ask the Peer again' : 'Ask the Peer about this card'} color={peerRead ? PEER_BLUE : dark ? PEER_BLUE_LIGHT : PEER_BLUE_INK} tint={tint(PEER_BLUE_INK)} onClick={() => { if (!peerBusy) onAskPeer(); }} pressed={peerBusy} testAttr="data-ask-peer" wide={peerRead ? 'Peer' : undefined}><InternIcon size={18} /></Act>}
-              {onDemote && <Act label="Turn back into a sticky" color={stickyC} tint={tint(stickyC)} onClick={() => { if (demoteLoses.length) setAskDemote(true); else onDemote(); }} pressed={askDemote} testAttr="data-demote"><IconToSticky /></Act>}
-              {onToSequence && <Act label="Make it a sequence" color={dark ? '#a5b4fc' : '#4f46e5'} tint={tint('#4f46e5')} onClick={onToSequence} testAttr="data-to-sequence"><IconToSequence /></Act>}
-              {onDelete && (
+              {!onMore && onDemote && <Act label="Turn back into a sticky" color={stickyC} tint={tint(stickyC)} onClick={() => { if (demoteLoses.length) setAskDemote(true); else onDemote(); }} pressed={askDemote} testAttr="data-demote"><IconToSticky /></Act>}
+              {!onMore && onToSequence && <Act label="Make it a sequence" color={dark ? '#a5b4fc' : '#4f46e5'} tint={tint('#4f46e5')} onClick={onToSequence} testAttr="data-to-sequence"><IconToSequence /></Act>}
+              {onMore && (
+                <span ref={moreRef} style={{ display: 'inline-flex' }}>
+                  <Act label="More: turn it into something else, or delete it" color={ink} tint={tint(dark ? '#ffffff' : '#1d2230')} testAttr="data-focus-more"
+                    onClick={() => { const r = moreRef.current?.getBoundingClientRect(); onMore(r ? { x: r.left, y: r.bottom + 6 } : { x: 200, y: 200 }); }}>
+                    {ico(<><circle cx="5" cy="12" r="1.4" /><circle cx="12" cy="12" r="1.4" /><circle cx="19" cy="12" r="1.4" /></>)}
+                  </Act>
+                </span>
+              )}
+              {!onMore && onDelete && (
                 <span className="sbx-act" style={{ ['--c' as any]: '#ef4444' }}>
                   <TrashButton dark={dark} size={15} noTitle label={isScene ? 'scene' : subject.kind === 'card' && subject.entity.type === 'character' ? 'character' : 'card'} onConfirm={onDelete} />
                   <span className="sbx-tip" aria-hidden>Delete</span>
@@ -429,8 +461,11 @@ export function FocusCard({ subject, dark, onDumpInto, aimed, onAskPeer, peerBus
               {(onAddLine || onAddSticky || onDemote || onToSequence || onDumpInto || onDelete) && <span aria-hidden style={{ width: 1, height: 16, background: dark ? '#2e2e36' : '#e6dfd0', margin: '0 6px' }} />}
             </>
           )}
-          <Act label="Close (Esc)" color={ink} tint={tint(dark ? '#ffffff' : '#1d2230')} onClick={onClose}>
-            {ico(<><path d="M18 6 6 18" /><path d="m6 6 12 12" /></>)}
+          {/* DONE, NOT AN X (FIL-750: "unclear if that's going to delete what
+              I've done or save what I've done"). What is typed is saved as it
+              is typed; this only closes the card, and says so. */}
+          <Act label="Everything is saved. Close (Cmd+Enter)" color={ink} tint={tint(dark ? '#ffffff' : '#1d2230')} onClick={onClose} wide="Done" testAttr="data-focus-done">
+            {ico(<path d="M20 6 9 17l-5-5" />)}
           </Act>
         </span>
       </div>
@@ -448,7 +483,7 @@ export function FocusCard({ subject, dark, onDumpInto, aimed, onAskPeer, peerBus
       {!isWorld && <div onKeyDownCapture={(e) => { enterOnTitle.current = autoFocusTitle && e.key === 'Enter'; }}>
       <InlineText
         testId="focus-title" as="div"
-        value={title} editable={!!onEditTitle} multiline={false} autoFocus={autoFocusTitle}
+        value={unnamedBeat ? '' : title} editable={!!onEditTitle} multiline={false} autoFocus={autoFocusTitle || unnamedBeat}
         onSave={(t) => {
           void onEditTitle?.(t);
           if (enterOnTitle.current) {
@@ -457,7 +492,7 @@ export function FocusCard({ subject, dark, onDumpInto, aimed, onAskPeer, peerBus
             try { body?.focus({ preventScroll: true }); } catch { body?.focus(); }
           }
         }}
-        placeholder={onEditTitle && !isWorld ? (isScene ? 'Name this scene' : subject.entity.type === 'character' ? 'Name this character' : 'Untitled') : 'Untitled'}
+        placeholder={onEditTitle && !isWorld ? (isBeat ? `Name this ${HEADER.lower}` : isScene ? 'Name this scene' : subject.entity.type === 'character' ? 'Name this character' : 'Untitled') : 'Untitled'}
         style={{ fontSize: 19, fontWeight: 650, lineHeight: 1.25, marginTop: 10, borderRadius: 3, margin: '10px -4px 0', padding: '1px 4px' }}
       />
       </div>}

@@ -401,8 +401,8 @@ export function sandboxTourSteps(api: {
     },
     {
       id: 'beat', target: () => q('[data-stage-item^="seq_tpl_"]'), prepare: api.closeCard,
-      title: 'Act I is a beat',
-      body: 'Beats are tabs on the line. Every scene after one belongs to it, up to the next: Act I runs until Neo wakes up in the real world.',
+      title: 'Act I heads its scenes',
+      body: 'Purple tabs sit on the line. Every scene after one belongs to it, up to the next: Act I runs until Neo wakes up in the real world. Use them for acts, or for sequences.',
     },
     {
       id: 'subplot', prepare: () => api.openSubplot('Neo and Trinity'), target: () => q('[data-strip-card]'),
@@ -501,8 +501,8 @@ export function importTourSteps(api: {
     },
     {
       id: 'import-beat', target: () => q('[data-beat-tab]')?.closest('[data-stage-item]') ?? q('[data-beat]'), prepare: api.closeCard,
-      title: 'Beats are tabs on the line',
-      body: 'Every scene after a beat belongs to it, up to the next. These came from reading your pages; rename one, move it, or add your own.',
+      title: 'Sequences are tabs on the line',
+      body: 'Every scene after a sequence belongs to it, up to the next. These came from reading your pages; rename one, move it, or add your own.',
     },
     {
       id: 'import-cast', target: () => q('[data-focus-slide="cast"]'), avoid: around,
@@ -516,7 +516,7 @@ export function importTourSteps(api: {
     {
       id: 'import-scenes', prepare: () => { api.closeCard(); api.showView('scenes'); }, target: () => q('[data-scenes-toggle]') ?? q('[data-tour="sbx-scenes"]'), open: boardOf,
       title: 'The whole script, in order',
-      body: 'Scenes lines everything up in story order: as a grid, in columns by beat, or on a timeline. Board brings the board back.',
+      body: 'Scenes lines everything up in story order: as a grid, in columns by sequence, or on a timeline. Board brings the board back.',
     },
     {
       id: 'import-characters', target: () => q('[data-tour="sbx-characters"]'), open: boardOf, prepare: () => { api.closeCard(); api.showView('characters'); },

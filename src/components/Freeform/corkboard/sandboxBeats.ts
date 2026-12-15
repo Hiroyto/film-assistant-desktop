@@ -90,7 +90,7 @@ export function beatLinks(beats: BeatInput[], scenes: string[], precedes: Link[]
  * each beat's scenes, and the links that put the beats on the line (the
  * element before -> the beat -> the element after).
  */
-export function beatLine(beats: BeatInput[], scenes: string[], precedes: Link[], anchors: Link[] = []): {
+export function beatLine(beats: BeatInput[], scenes: string[], precedes: Link[], anchors: Link[] = [], writerOrder: string[] = []): {
   line: string[]; beatOf: Map<string, string>; scenesOf: Map<string, string[]>; links: Link[];
 } {
   // Scenes the links leave free (a dump's own chain with no link into the
@@ -100,7 +100,18 @@ export function beatLine(beats: BeatInput[], scenes: string[], precedes: Link[],
   const storedAt = new Map<string, number>();
   beats.forEach((b, i) => { for (const sc of b.scenes) if (!storedAt.has(sc)) storedAt.set(sc, i); });
   const given = new Map(scenes.map((id, i) => [id, i]));
-  const tie = [...scenes].sort((a, b) => (storedAt.get(a) ?? 1e6) - (storedAt.get(b) ?? 1e6) || given.get(a)! - given.get(b)!);
+  // THE WRITER'S ORDER FIRST (FIL-747): where the links leave two scenes
+  // free, the order the writer last left the Scenes view in decides, so the
+  // line here and the Scenes view never disagree about a scene made by hand
+  // (no links yet). Scenes that order does not name keep the rule above.
+  const wrote = new Map(writerOrder.map((id, i) => [id, i]));
+  const tie = [...scenes].sort((a, b) => {
+    const wa = wrote.get(a), wb = wrote.get(b);
+    if (wa !== undefined && wb !== undefined) return wa - wb;
+    if (wa !== undefined) return -1;
+    if (wb !== undefined) return 1;
+    return (storedAt.get(a) ?? 1e6) - (storedAt.get(b) ?? 1e6) || given.get(a)! - given.get(b)!;
+  });
   const order = sceneLine(tie, precedes);
   const rank = new Map(order.map((id, i) => [id, i]));
   // Where each beat goes: the index of the scene it sits before. Its own

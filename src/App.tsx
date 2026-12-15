@@ -32,7 +32,6 @@
 
 import React, { useRef } from 'react';
 import './App.css';
-import { useMutation } from "react-query";
 import { useState, useEffect, createContext, useCallback, useContext } from "react";
 import { fetchUserAttributes, fetchAuthSession, AuthSession, JWT } from 'aws-amplify/auth';
 import { FetchUserAttributesOutput } from 'aws-amplify/auth';
@@ -47,7 +46,6 @@ import { debounce } from "lodash";
 import { Cache } from 'aws-amplify/utils';
 import { useNavigate } from 'react-router-dom';
 import Pricing from './pages/app/Pricing';
-import Home from './pages/app/home';
 import Profile from './pages/app/Profile';
 import NotFound from './components/notfound';
 import '@aws-amplify/ui-react/styles.css';
@@ -62,10 +60,8 @@ import { User } from './models/user';
 import Community from './components/community';
 import Login from './pages/auth/Login';
 import Events from './components/events';
-import { Scripts } from './components/Scripts/Scripts';
 import { Event, EventStatus, Winner, Submission } from './models/event';
 import Landing from './components/landing';
-import Scenes from './components/scenes';
 import FreeformDemo from './pages/app/freeform-demo';
 import FreeformCorkboard from './pages/app/freeform-corkboard';
 import FreeformScript from './pages/app/freeform-script';
@@ -82,8 +78,6 @@ import { isDesktop } from './lib/ipcClient';
 import { isLocalFirst } from './lib/localFirst';
 import { safeApiCall } from './models/apiHelpers';
 import { startDesktopDataLifecycle, DesktopLifecycleHandle } from './data/desktop-lifecycle';
-import { cacheDataToCanonical } from './features/story-workspace/model/cacheDataAdapter';
-import { saveStory } from './features/story-workspace/model/storySave';
 import { storyRepo, characterRepo } from './data/local-db/repositories';
 import { saveCharacters as saveCharactersLocal } from './features/characters/model/characterCommands';
 import { CHARACTER_REFRESH_TIMEOUT_MS } from './data/sync-agent/idempotency';
@@ -533,25 +527,9 @@ function AppContent() {
     return () => clearInterval(tokenRefresh);
   }, [authStatus === 'authenticated']);
 
-  // ============================================================================
-  // EFFECT: AUTO-SAVE INTERVAL
-  // ============================================================================
-
-  /**
-   * Automatically saves the current story every 30 minutes (1800000ms) as a
-   * safety measure. This prevents data loss if the user forgets to save.
-   * 
-   * NOTE: Most saves are triggered by user actions (typing, generating content).
-   * This is a backup mechanism.
-   */
-  useEffect(() => {
-    const savedWork = setInterval(async () => {
-      if (data.title !== "") {
-        mutateSave.mutateAsync({ title: data.title, storyId: data.storyId });
-      }
-    }, 1800000); // 30 minutes
-    return () => clearInterval(savedWork);
-  }, [authStatus === 'authenticated']);
+  // The 30 minute auto-save of the outline editor's story is gone (FIL-733):
+  // the editor is retired, and that save wrote a blank "Untitled Story" record
+  // for accounts that never made one, which then opened the old setup screen.
 
   // ============================================================================
   // EFFECT: FETCH USER DATA FROM DYNAMODB
@@ -1710,14 +1688,8 @@ function AppContent() {
    */
   const handleSignOut = async () => {
     try {
-      if (data.title !== "") {
-        try {
-          await mutateSave.mutateAsync({ title: data.title, storyId: data.storyId });
-        } catch (saveError) {
-          console.error('Error saving before signout:', saveError);
-          // Continue with signout even if save fails
-        }
-      }
+      // No save of the outline editor's story on the way out (FIL-733): the
+      // editor is retired and nothing writes its fields any more.
       // Flush the local sync queue before signing out so queued mutations reach the
       // backend before the token is invalidated (BR-MIGRAR-008). No-op on web.
       try {
@@ -1745,152 +1717,9 @@ function AppContent() {
   // DATABASE SAVE MUTATION
   // ============================================================================
 
-  /**
-   * mutateSave
-   * 
-   * React Query mutation for saving stories to DynamoDB.
-   * 
-   * WHY REACT QUERY:
-   * - Handles loading/error states automatically
-   * - Provides retry logic for failed requests
-   * - Caches mutation results
-   * - Prevents duplicate simultaneous saves
-   * 
-   * MUTATION FLOW:
-   * 1. mutationFn: Calls save() with title and storyId
-   * 2. onSuccess: Updates local state with response data
-   * 3. onError: Logs error (toast shown by caller)
-   * 
-   * CALLED BY:
-   * - home.tsx handleDebouncedSave (typing saves)
-   * - Auto-save interval (every 30 min)
-   * - Sign out handler (save before leaving)
-   */
-  const mutateSave = useMutation({
-    mutationFn: (saveData: { title: string; storyId?: string }) => {
-      return save(saveData.title, saveData.storyId);
-    },
-    onSuccess: (res: any) => {
-      if (res.data.statusCode == 200) {
-        console.log("Saved!")
-
-        // Update user's works list with response
-        if (res.data.body.works) {
-          setUser((prevUser: User | undefined) => {
-            if (!prevUser) return prevUser;
-            return {
-              ...prevUser,
-              works: res.data.body.works
-            };
-          });
-        }
-
-        // For new stories, update local storyId
-        if (res.data.body.storyId && !data.storyId) {
-          const newData = {
-            ...data,
-            storyId: res.data.body.storyId
-          };
-          setData(newData);
-        }
-      }
-    },
-    onError: (error: any) => {
-      console.log("Save error:", error);
-    },
-  });
-
-  /**
-   * save
-   * 
-   * Sends story data to the backend for persistence in DynamoDB.
-   * 
-   * API ENDPOINT: POST /works
-   * EVENT: "save"
-   * 
-   * PAYLOAD STRUCTURE:
-   * {
-   *   event: "save",
-   *   title: "My Story",
-   *   storyId: "story_123_abc",
-   *   userId: "user-cognito-id",
-   *   M: "Setting content...",
-   *   T: "Theme content...",
-   *   // ... all other fields
-   * }
-   * 
-   * IMPORTANT FIELDS:
-   * - title: Used for display, not unique identifier
-   * - storyId: Unique identifier, prevents title collisions
-   * - userId: Cognito username, ensures data isolation
-   * - BRAINSTORM: New field (Nov 2025), input for AI story generation
-   * 
-   * RESPONSE:
-   * {
-   *   statusCode: 200,
-   *   body: {
-   *     works: { ... },  // Updated works list
-   *     storyId: "...",  // Story ID (for new stories)
-   *     message: "..."   // Success message
-   *   }
-   * }
-   * 
-   * ERROR HANDLING:
-   * - 400: Storage limit reached (user must delete stories)
-   * - 401: Token expired (user must log in again)
-   * - 500: Server error (Lambda or DynamoDB issue)
-   * 
-   * @param title - Story title
-   * @param storyId - Optional story ID (for updates vs. new stories)
-   * @returns Axios response promise
-   */
-  const save = async (title: string, storyId?: string) => {
-    // A1 (local-first / AD-01): no desktop, grava o SQLite PRIMEIRO e enfileira o
-    // push ao /works (push-worker faz retry/backoff). storyId é client-gen (COD-002);
-    // a serialização canônica preserva segments+scenes (corrige RISK-011 lossy save).
-    // Retorna um envelope no mesmo shape do backend p/ o onSuccess do mutateSave.
-    if (isLocalFirst()) {
-      const userId = token?.payload['cognito:username'] as string;
-      const effectiveStoryId = storyId || data.storyId || generateStoryId();
-      const canonical = cacheDataToCanonical({ ...data, title, storyId: effectiveStoryId });
-      await saveStory(canonical, userId, { forceImmediate: true });
-      const works = await worksFromLocal(userId);
-      return { data: { statusCode: 200, body: { storyId: effectiveStoryId, works } } } as any;
-    }
-
-    const payload: any = {
-      "event": "save",
-      "title": title,
-      "userId": token?.payload['cognito:username'],
-      "M": data.M,
-      "T": data.T,
-      "G": data.G,
-      "CQ": data.CQ,
-      "SUM": data.SUM,
-      "BRAINSTORM": data.BRAINSTORM || "",
-      "S1": data.S1,
-      "S2": data.S2,
-      "S3": data.S3,
-      "S4": data.S4,
-      "S5": data.S5,
-      "S6": data.S6,
-      "S7": data.S7,
-      "S8": data.S8,
-      "S9": data.S9,
-      "screenplayContent": data.screenplayContent || "",
-    };
-
-    // Include storyId for updates
-    if (storyId || data.storyId) {
-      payload.storyId = storyId || data.storyId;
-    }
-
-    const res = await axios.post(`${process.env.REACT_APP_URL}/works`, payload, {
-      headers: { "Authorization": token?.toString() }
-    });
-
-    return res;
-  }
+  // The app-level story save (mutateSave + save) is gone with the outline
+  // editor (FIL-733): it posted the old outline fields to /works with no
+  // workflow, which prod stamped 'outline'.
 
   // ============================================================================
   // EFFECT: NATIVE MENU ACTIONS (Fase de Integração — SCR-0027)
@@ -1899,15 +1728,12 @@ function AppContent() {
   // re-dispatches them as window CustomEvents. Wire them to real actions here.
   useEffect(() => {
     if (!isDesktop()) return;
-    const onSave = () => {
-      if (!data?.title) { toast('Nothing to save yet.'); return; }
-      void toast.promise(mutateSave.mutateAsync({ title: data.title, storyId: data.storyId }), {
-        loading: 'Saving…',
-        success: 'Saved',
-        error: 'Save failed',
-      });
-    };
-    const onNew = () => navigate('/home');
+    // File → Save saved the outline editor's story through mutateSave, which is
+    // gone with the editor (FIL-733). The board and the script save as you work.
+    const onSave = () => { toast('Your board and script save as you work.'); };
+    // New Story opens the dashboard, where stories are created (/home, the
+    // outline editor, is retired and only redirects there).
+    const onNew = () => navigate('/dashboard');
     const onTour = () => tourCtx?.startTour(tutorialSteps as any);
     const onCheckUpdates = () =>
       toast("You're on the latest version — updates install automatically.");
@@ -1922,7 +1748,7 @@ function AppContent() {
       window.removeEventListener('app:check-updates', onCheckUpdates);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [data?.title, data?.storyId]);
+  }, []);
 
   // ============================================================================
   // RENDER: CONTEXT PROVIDER + ROUTES
@@ -2043,9 +1869,11 @@ function AppContent() {
                     <HomePage />
                   </ProtectedRoute>
                 } />
+                {/* The outline editor and its Scenes and Scripts pages are retired
+                    (FIL-733): their old links go to the dashboard. */}
                 <Route path="/home" element={
                   <ProtectedRoute>
-                    <Home attributes={attributes} user={user} setUser={setUser} signOut={handleSignOut} />
+                    <Navigate to="/dashboard" replace />
                   </ProtectedRoute>
                 } />
                 <Route path="/profile" element={
@@ -2065,12 +1893,12 @@ function AppContent() {
                 } />
                 <Route path="/scenes" element={
                   <ProtectedRoute>
-                    <Scenes attributes={attributes} user={user} signOut={handleSignOut} />
+                    <Navigate to="/dashboard" replace />
                   </ProtectedRoute>
                 } />
                 <Route path="/scripts" element={
                   <ProtectedRoute>
-                    <Scripts attributes={attributes} user={user} signOut={handleSignOut} />
+                    <Navigate to="/dashboard" replace />
                   </ProtectedRoute>
                 } />
 

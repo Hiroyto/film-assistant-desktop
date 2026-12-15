@@ -467,9 +467,13 @@ test('a scene deletes from its expanded view after one more click; the cast pick
   const pos = defaultLayout(items, {}, { w: 1400 });
   const onDelete = jest.fn(); const onAddCast = jest.fn();
   const { container } = render(<SandboxBoard items={items} positions={pos} onMove={() => {}} focusId="e2" onFocus={() => {}} allEntities={entities} edges={{ involves: [{ from: 'e2', to: 'c1' }] } as any} onDeleteCard={onDelete} onAddCast={onAddCast} />);
-  fireEvent.click(container.querySelector('[data-focus-card] [data-delete-card]')!);
+  // Delete lives in the card's ... menu now (2026-12-14), still two clicks.
+  fireEvent.click(container.querySelector('[data-focus-card] [data-focus-more]')!);
+  const del = () => document.querySelector('[data-card-menu] [data-sticky-menu-item="card-delete"]') as HTMLElement;
+  fireEvent.click(del());
   expect(onDelete).not.toHaveBeenCalled();
-  fireEvent.click(container.querySelector('[data-focus-card] [data-delete-confirm]')!);
+  expect(del().textContent).toMatch(/Sure\? Click again/);
+  fireEvent.click(del());
   expect(onDelete).toHaveBeenCalledWith('e2');
   // e2 has no location tagged; Where still shows (Ben, 2026-10-13).
   expect(Array.from(container.querySelectorAll('[data-focus-chips] [data-focus-slide]')).map((b) => b.getAttribute('data-focus-slide'))).toContain('where');
@@ -595,7 +599,7 @@ test('a sticky turns into a subplot from its menu', () => {
   fireEvent.contextMenu(container.querySelector('[data-sticky-id="s9"]')!, { clientX: 300, clientY: 200 });
   const item = document.querySelector('[data-sticky-menu-item="turn-subplot"]') as HTMLElement;
   expect(item.tagName).toBe('BUTTON');
-  expect(document.querySelector('[data-sticky-menu-item="turn-sequence"]')!.textContent).toMatch(/Beat/);
+  expect(document.querySelector('[data-sticky-menu-item="turn-sequence"]')!.textContent).toMatch(/Sequence/);
   fireEvent.click(item);
   expect(onTurn).toHaveBeenCalledWith('s9', 'subplot');
 });
@@ -1161,20 +1165,27 @@ test('turning a card back says what it drops, and asks first; a card with nothin
   const pos = defaultLayout(items, {}, { w: 1400 });
   const onDemote = jest.fn();
   const { container, rerender } = render(<SandboxBoard items={items} positions={pos} onMove={() => {}} edges={edges as any} focusId="e1" onDemoteCard={onDemote} />);
-  fireEvent.click(container.querySelector('[data-demote]')!);
+  // Turn into > Sticky is in the card's ... menu now (2026-12-14): the first
+  // click says what it loses, the second turns it.
+  const more = () => fireEvent.click(container.querySelector('[data-focus-card] [data-focus-more]')!);
+  const sticky = () => document.querySelector('[data-card-menu] [data-sticky-menu-item="card-turn-sticky"]') as HTMLElement;
+  more();
+  fireEvent.click(sticky());
   expect(onDemote).not.toHaveBeenCalled();
-  const ask = container.querySelector('[data-demote-ask]')!;
-  expect(ask.textContent).toMatch(/loses its place in the scene order, 1 character in it and where it happens\. Undo brings them back/);
-  fireEvent.click(container.querySelector('[data-demote-no]')!);
-  expect(container.querySelector('[data-demote-ask]')).toBeNull();
-  fireEvent.click(container.querySelector('[data-demote]')!);
-  fireEvent.click(container.querySelector('[data-demote-yes]')!);
+  expect(sticky().textContent).toMatch(/It loses its place in the scene order, 1 character in it and where it happens\. Click again/);
+  // Esc backs out with nothing turned.
+  fireEvent.keyDown(window, { key: 'Escape' });
+  expect(document.querySelector('[data-card-menu]')).toBeNull();
+  expect(onDemote).not.toHaveBeenCalled();
+  more();
+  fireEvent.click(sticky());
+  fireEvent.click(sticky());
   expect(onDemote).toHaveBeenCalledWith('e1', expect.anything());
   // Nothing to drop: no question.
   onDemote.mockClear();
   rerender(<SandboxBoard items={items} positions={pos} onMove={() => {}} edges={{}} focusId="e2" onDemoteCard={onDemote} />);
-  fireEvent.click(container.querySelector('[data-demote]')!);
-  expect(container.querySelector('[data-demote-ask]')).toBeNull();
+  more();
+  fireEvent.click(sticky());
   expect(onDemote).toHaveBeenCalledWith('e2', expect.anything());
 });
 

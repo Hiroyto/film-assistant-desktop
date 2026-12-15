@@ -22,6 +22,7 @@
 // cuts both, so a sticky says "dump 1", never the state. A card's place
 // after another is the dashed thread, not words on the card (2026-10-09).
 
+import { headerKicker } from './headerLabel';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { LabelSet, ProjectEdges, ProjectEntity, SandboxBadge, SandboxFragment, WorldEntry } from '../../../lib/freeformApi';
 import { EVOKES_TRANSITIONS, EVOKES_TRANSITIONS_BY_NARRATIVE_STATUS } from '../../../lib/freeformApi';
@@ -29,9 +30,11 @@ import { getEntityColor, hexToRgba } from '../entityColors';
 import { paperFor, stickyPaper, stickyPaperKey } from './sandbox';
 import { InlineText } from './inlineText';
 import { PaperBar, RichText, plainOf } from './richText';
-import { DropConfirm, GroupMenu, StickyMenu, type MenuCard, type TurnKind } from './stickyMenu';
+import { CardMenu, DropConfirm, GroupMenu, StickyMenu, type MenuCard, type TurnKind } from './stickyMenu';
 import { liftColor, useThemeMode } from './theme';
 import { ColorDot, colorIn, colorMatches, shade } from './storylineLabels';
+import { LABEL_PALETTE } from '../../../lib/freeformApi';
+import { sceneCast, CAST_CAP, type CastMark } from './sceneCast';
 import { CastCtx, DialogueFace, LineNote, NOTE_STYLE, SpeakerPick, SCRIPT_FACE, bareLine, type CastMember } from './dialogue';
 import { TrashButton } from './sandboxTrash';
 import { TemplateTag } from './sandboxTemplates';
@@ -644,7 +647,56 @@ function MiniStickies({ list, dark }: { list: SandboxFragment[]; dark: boolean }
   );
 }
 
-function IndexCard({ entity, attached, dark, orderNo, frameColor, dotColor, dim, colorSet, onColor, stripe, stripeTag, tagColor, dots, place, unfolded = false, onResize, plainSize = false, point = 'right', forceSize }: { entity: ProjectEntity; attached: SandboxFragment[]; dark: boolean; unfolded?: boolean;
+/** WHO IS IN THE SCENE (FIL-743; Ben, 2026-12-14): initials in the card's
+ *  header, five at most; a + holds the rest and opens on a click; the name
+ *  shows under the pointer. A followed character wears their color. */
+function CastMarks({ cast, dark }: { cast: CastMark[]; dark: boolean }) {
+  const [tip, setTip] = useState<string | null>(null);
+  const [open, setOpen] = useState(false);
+  const ref = useRef<HTMLSpanElement | null>(null);
+  useEffect(() => {
+    if (!open) return;
+    const down = (e: PointerEvent) => { if (!ref.current?.contains(e.target as Node)) setOpen(false); };
+    const key = (e: KeyboardEvent) => { if (e.key === 'Escape') setOpen(false); };
+    window.addEventListener('pointerdown', down, true); window.addEventListener('keydown', key, true);
+    return () => { window.removeEventListener('pointerdown', down, true); window.removeEventListener('keydown', key, true); };
+  }, [open]);
+  const shown = cast.slice(0, CAST_CAP);
+  const rest = cast.length - shown.length;
+  const stop = (e: React.SyntheticEvent) => e.stopPropagation();
+  const mark = (c: CastMark, size = 15): React.CSSProperties => ({ width: c.initials.length > 1 ? size + 4 : size, height: size, borderRadius: 999, background: shade(c.color, dark), color: '#fff', fontSize: 8.5, fontWeight: 800, letterSpacing: 0, textTransform: 'none', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0, lineHeight: 1 });
+  const hovered = tip ? cast.find((c) => c.id === tip) : undefined;
+  return (
+    <span ref={ref} data-scene-cast style={{ position: 'relative', display: 'inline-flex', alignItems: 'center', gap: 2 }}>
+      {shown.map((c) => (
+        <span key={c.id} data-cast-mark={c.id} aria-label={c.name} onPointerEnter={() => setTip(c.id)} onPointerLeave={() => setTip((t) => (t === c.id ? null : t))} style={mark(c)}>{c.initials}</span>
+      ))}
+      {rest > 0 && (
+        <button type="button" data-cast-more aria-expanded={open} aria-label={`${rest} more in this scene`} onPointerDown={stop} onPointerUp={stop} onClick={(e) => { e.stopPropagation(); setOpen((v) => !v); }} onDoubleClick={stop}
+          style={{ height: 15, padding: '0 5px', borderRadius: 999, border: `1px solid ${dark ? '#3a3a42' : '#d9d2c3'}`, background: open ? (dark ? 'rgba(255,255,255,.1)' : '#f3ecdd') : 'transparent', color: dark ? '#b0b0ba' : '#6b6558', font: 'inherit', fontSize: 9, fontWeight: 800, letterSpacing: 0, cursor: 'pointer', lineHeight: 1 }}>+{rest}</button>
+      )}
+      {hovered && !open && (
+        <span role="tooltip" data-cast-tip style={{ position: 'absolute', right: 0, top: 19, zIndex: 5, padding: '3px 8px', borderRadius: 6, background: dark ? '#f2f2f5' : '#1d2230', color: dark ? '#1d2230' : '#fff', fontSize: 11, fontWeight: 600, letterSpacing: 0, textTransform: 'none', whiteSpace: 'nowrap', pointerEvents: 'none' }}>{hovered.name}</span>
+      )}
+      {open && (
+        <span data-cast-list onPointerDown={stop} onPointerUp={stop} onClick={stop} style={{ position: 'absolute', right: 0, top: 19, zIndex: 6, minWidth: 150, maxWidth: 220, padding: 6, borderRadius: 8, background: dark ? '#1c1c20' : '#fff', border: `1px solid ${dark ? '#2e2e35' : '#e3e0d6'}`, boxShadow: '0 10px 28px rgba(0,0,0,.2)', display: 'flex', flexDirection: 'column', gap: 4, textTransform: 'none', letterSpacing: 0 }}>
+          {cast.map((c) => (
+            <span key={c.id} style={{ display: 'flex', alignItems: 'center', gap: 7, fontSize: 12, fontWeight: 600, color: dark ? '#e6e6ea' : '#1d2230' }}>
+              <span aria-hidden style={mark(c)}>{c.initials}</span>
+              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{c.name}</span>
+            </span>
+          ))}
+        </span>
+      )}
+    </span>
+  );
+}
+
+function IndexCard({ entity, attached, dark, orderNo, frameColor, dotColor, dim, colorSet, onColor, onMenu, cast, stripe, stripeTag, tagColor, dots, place, unfolded = false, onResize, plainSize = false, point = 'right', forceSize }: {
+  /** Who is in the scene, the leads first (sceneCast.ts). */
+  cast?: CastMark[];
+  /** Right-click: the card menu (color, Turn into, Delete) in place of the bare palette. */
+  onMenu?: (at: { x: number; y: number }) => void; entity: ProjectEntity; attached: SandboxFragment[]; dark: boolean; unfolded?: boolean;
   /** The timeline draws a card at its slot's size. */
   forceSize?: { w: number; h: number };
   /** Which way a beat tab points: the way the line leaves it. */
@@ -698,7 +750,7 @@ function IndexCard({ entity, attached, dark, orderNo, frameColor, dotColor, dim,
   const frame = beatColor ? shade(beatColor, dark) : frameColor ? shade(frameColor, dark) : color;
   // A character is its name until the writer pulls the card open (Ben, 2026-11-18).
   const body = entity.type === 'character' && h < CHAR_OPEN_H ? '' : String(entity.summary ?? entity.description ?? '').trim();
-  const kicker = entity.type === 'event' ? 'Scene' : isBeat ? 'Beat' : entity.type.charAt(0).toUpperCase() + entity.type.slice(1);
+  const kicker = entity.type === 'event' ? 'Scene' : isBeat ? headerKicker(entity as any) : entity.type.charAt(0).toUpperCase() + entity.type.slice(1);
   const isScene = entity.type === 'event' || entity.type === 'sequence';
   // The summary takes whatever the title leaves, in whole lines, ending on an
   // ellipsis. A fixed clamp clipped mid-glyph whenever the title ran long
@@ -733,17 +785,18 @@ function IndexCard({ entity, attached, dark, orderNo, frameColor, dotColor, dim,
         ? `0.75,0.75 ${w - 0.75},0.75 ${w - 0.75},${h - NV} ${w / 2},${h - 0.75} 0.75,${h - NV}`
         : `0.75,0.75 ${w - N},0.75 ${w - 0.75},${h / 2} ${w - N},${h - 0.75} 0.75,${h - 0.75}`;
     return (
-      <div data-beat-tab={done ? 'done' : beatCount ? 'started' : 'empty'} data-points={point} title={done ? 'A beat you marked done. Click to open it.' : 'Click to open'}
+      <div data-beat-tab={done ? 'done' : beatCount ? 'started' : 'empty'} data-points={point} title={done ? 'A sequence you marked done. Click to open it.' : 'Click to open'}
+        onContextMenu={onMenu ? (e) => { e.preventDefault(); e.stopPropagation(); onMenu({ x: e.clientX, y: e.clientY }); } : undefined}
         style={{ width: w, height: h, boxSizing: 'border-box', position: 'relative', userSelect: 'none', opacity: done ? 0.55 : dim ? 0.3 : 1, transition: 'opacity 300ms ease' }}>
         <svg aria-hidden width={w} height={h} style={{ position: 'absolute', inset: 0, display: 'block' }}>
           <polygon points={pts} fill={`color-mix(in srgb, ${ink} ${dark ? 26 : 14}%, ${dark ? '#1e1e22' : '#fffdf7'})`} stroke={ink} strokeWidth={1.5} strokeLinejoin="round" />
         </svg>
         <div style={{ position: 'relative', height: '100%', boxSizing: 'border-box', padding: point === 'left' ? `0 14px 0 ${N + 10}px` : point === 'down' ? `0 14px ${NV}px 14px` : `0 ${N + 10}px 0 14px`, display: 'flex', flexDirection: 'column', justifyContent: 'center', gap: 3 }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, fontSize: 9.5, fontWeight: 700, letterSpacing: '.6px', textTransform: 'uppercase', color: ink }}>
-            <span data-beat-kicker>{done ? 'Beat \u00b7 done' : 'Beat'}</span>
+            <span data-beat-kicker>{done ? `${headerKicker(entity as any)} \u00b7 done` : headerKicker(entity as any)}</span>
             {beatCount > 0 && <span data-beat-count style={{ letterSpacing: 0, textTransform: 'none', fontVariantNumeric: 'tabular-nums' }}>{beatCount} {beatCount === 1 ? 'scene' : 'scenes'}</span>}
           </div>
-          <span style={{ fontSize: 13, fontWeight: 650, lineHeight: 1.25, color: dark ? '#f0f0f3' : '#1d2230', overflow: 'hidden', display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', ...(title ? {} : { opacity: .5, fontStyle: 'italic' }) }}>{title || 'Unnamed beat'}</span>
+          <span style={{ fontSize: 13, fontWeight: 650, lineHeight: 1.25, color: dark ? '#f0f0f3' : '#1d2230', overflow: 'hidden', display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', ...(title ? {} : { opacity: .5, fontStyle: 'italic' }) }}>{title || 'Unnamed sequence'}</span>
         </div>
       </div>
     );
@@ -755,7 +808,7 @@ function IndexCard({ entity, attached, dark, orderNo, frameColor, dotColor, dim,
       title={stripe !== undefined ? undefined : 'Click to open'}
       data-strip-lit={stripe ? '1' : undefined}
       onMouseEnter={() => setHover(true)} onMouseLeave={() => setHover(false)}
-      onContextMenu={onColor ? (e) => { e.preventDefault(); e.stopPropagation(); setPaletteOpen(true); } : undefined}
+      onContextMenu={onMenu ? (e) => { e.preventDefault(); e.stopPropagation(); onMenu({ x: e.clientX, y: e.clientY }); } : onColor ? (e) => { e.preventDefault(); e.stopPropagation(); setPaletteOpen(true); } : undefined}
       style={{
         width: w, height: h, boxSizing: 'border-box', position: 'relative',
         padding: '10px 16px 10px',
@@ -772,6 +825,15 @@ function IndexCard({ entity, attached, dark, orderNo, frameColor, dotColor, dim,
     >
       <div style={{ position: 'absolute', left: 0, right: 0, top: 32, height: 1.5, background: frame, opacity: .7 }} />
       {stripe && <div aria-hidden data-strip-stripe style={{ position: 'absolute', left: -1.5, top: -1.5, bottom: -1.5, width: 6, borderRadius: '3px 0 0 3px', background: shade(stripe, dark) }} />}
+      {/* THE EDGE BAND (FIL-743, Luisa: the dots were too small to read). The
+          scene's subplots, or the characters followed in it, as one band down
+          its left edge, a segment each, so a board reads by color from far
+          out. An open pill's own stripe takes its place while it is open. */}
+      {!stripe && !stripeTag && dots && dots.length > 0 && (
+        <div aria-hidden data-scene-band style={{ position: 'absolute', left: -1.5, top: -1.5, bottom: -1.5, width: 8, borderRadius: '3px 0 0 3px', overflow: 'hidden', display: 'flex', flexDirection: 'column' }}>
+          {dots.map((c, i) => <span key={i} data-subplot-dot style={{ flex: 1, background: shade(c, dark) }} />)}
+        </div>
+      )}
 
       <div style={{ fontSize: 9.5, fontWeight: 700, letterSpacing: '.6px', textTransform: 'uppercase', color: frame, display: 'flex', justifyContent: 'space-between', height: 14, gap: 8 }}>
         <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
@@ -780,11 +842,11 @@ function IndexCard({ entity, attached, dark, orderNo, frameColor, dotColor, dim,
           {kicker}
         </span>
         {isBeat && <span data-beat-count style={{ fontSize: 9.5, fontWeight: 700, letterSpacing: '.3px', padding: '1px 7px', borderRadius: 999, textTransform: 'none', ...(beatCount ? { background: frame, color: '#fff' } : { color: dark ? '#82828c' : '#888' }) }}>{beatCount ? `${beatCount} ${beatCount === 1 ? 'scene' : 'scenes'}` : 'No scenes yet'}</span>}
-        {(stripeTag || place || (dots && dots.length > 0)) && (
+        {(stripeTag || place || (cast && cast.length > 0)) && (
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}>
+            {!stripeTag && cast && cast.length > 0 && <CastMarks cast={cast} dark={dark} />}
             {!stripeTag && place && <span data-scene-place title={`Sequence ${place.label.split('.')[0]}, scene ${place.label.split('.')[1]}`} style={{ fontSize: 9.5, fontWeight: 700, letterSpacing: '.3px', padding: '1px 6px', borderRadius: 999, background: shade(place.color, dark), color: '#fff', fontVariantNumeric: 'tabular-nums' }}>{place.label}</span>}
             {stripeTag && (tagColor || stripe) && <span data-strip-tag style={{ fontSize: 9, fontWeight: 700, letterSpacing: '.4px', padding: '1px 6px', borderRadius: 999, background: shade((tagColor || stripe)!, dark), color: '#fff' }}>{stripeTag}</span>}
-            {!stripeTag && dots?.map((c, i) => <span key={i} data-subplot-dot aria-hidden style={{ width: 7, height: 7, borderRadius: '50%', background: shade(c, dark) }} />)}
           </span>
         )}
       </div>
@@ -1422,7 +1484,10 @@ export function SandboxBoard({
   labelSet,
   onSetColor,
   onToSequence,
+  onToScene,
+  onHeaderWord,
   stripPick,
+  hoverLit,
   sceneDots,
   focusExtra,
   scenePlace,
@@ -1586,6 +1651,10 @@ export function SandboxBoard({
   onSetColor?: (cardId: string, color: string) => void;
   /** FIL-709: raise a scene to a sequence (it goes to the strip). */
   onToSequence?: (cardId: string) => void;
+  /** The word a header is called by, from its menu ('' = the default). */
+  onHeaderWord?: (cardId: string, word: string) => void;
+  /** A sequence put back on the board as a scene (the card menu's Turn into). */
+  onToScene?: (cardId: string) => void;
   /** FIL-708: a card open in the strip. Its scenes light with a stripe in its
    *  colour, everything else dims, and a click on a scene adds or removes it. */
   stripPick?: { lit: Set<string>; color: string; onToggle: (sceneId: string) => void; tags?: Map<string, string>; onClose?: () => void;
@@ -1598,6 +1667,9 @@ export function SandboxBoard({
   scenePlace?: Map<string, { label: string; color: string }>;
   /** FIL-711: with the Subplots set shown, each scene's subplot colours, drawn as dots. */
   sceneDots?: Map<string, string[]>;
+  /** The scenes of the pill the pointer is on in the strip: the other
+   *  scenes fade while it is there (FIL-743). */
+  hoverLit?: Set<string>;
   /** FIL-707: the set the strip shows (the dot, the filter) and the set that paints the frames. Both default to the first set. */
   colorSetId?: string;
   paintSetId?: string;
@@ -1811,6 +1883,10 @@ export function SandboxBoard({
   const [pendingDrop, setPendingDrop] = useState<{ id: string; target: string; pos: Pos } | null>(null);
   // The sticky menu (right-click, or the sticky's kind label).
   const [stickyMenu, setStickyMenu] = useState<{ id: string; at: { x: number; y: number } } | null>(null);
+  const [cardMenu, setCardMenu] = useState<{ id: string; at: { x: number; y: number } } | null>(null);
+  // Who is in each scene, for the initials on its card (sceneCast.ts).
+  const castByScene = useMemo(() => sceneCast(items.filter((x): x is Extract<StageItem, { kind: 'card' }> => x.kind === 'card').map((x) => x.entity as any), edges?.involves, 'characters', LABEL_PALETTE), [items, edges?.involves]);
+  const closeCardMenu = useCallback(() => setCardMenu(null), []);
   dropOnRef.current = dropOn;
   const positionsRef = useRef(positions);
   positionsRef.current = positions;
@@ -2068,8 +2144,9 @@ export function SandboxBoard({
   // The legend's filter, by colour. Scenes only.
   const dimOf = useCallback((e: ProjectEntity): boolean => {
     if (stripPick) return !(e.type === 'event' && stripPick.lit.has(e.id));
+    if (hoverLit) return e.type === 'event' && !hoverLit.has(e.id);
     return !colorFilter?.size || (e.type !== 'event' && e.type !== 'sequence') ? false : !colorMatches(e, colorFilter, colorSetId);
-  }, [colorFilter, colorSetId, stripPick]);
+  }, [colorFilter, colorSetId, stripPick, hoverLit]);
   // The ordered run's numbers (1, 2, 3...): the saved order, as it reads on the wall.
   const runIndex = useMemo(() => {
     const m = new Map<string, number>(); let n = 0;
@@ -3324,7 +3401,7 @@ export function SandboxBoard({
         const bp = positions[cardHover];
         const color = dark ? 'rgba(118,168,249,.9)' : 'rgba(59,130,246,.85)';
         return (
-          <button type="button" data-grid-plus={cardHover} title={onInsertBeatBetween ? undefined : "Add a scene here"} aria-label={onInsertBeatBetween ? "Add a scene or a beat here" : "Add a scene here"}
+          <button type="button" data-grid-plus={cardHover} title={onInsertBeatBetween ? undefined : "Add a scene here"} aria-label={onInsertBeatBetween ? "Add a scene or a sequence here" : "Add a scene here"}
             onMouseEnter={() => { if (cardHoverTimer.current) { window.clearTimeout(cardHoverTimer.current); cardHoverTimer.current = null; } }}
             onMouseLeave={() => hoverCard(null)}
             onPointerDown={(e) => e.stopPropagation()}
@@ -3347,7 +3424,7 @@ export function SandboxBoard({
         const i = sceneOrder.indexOf(sl.after);
         const next = i >= 0 ? sceneOrder[i + 1] ?? null : null;
         const bp = positions[sl.after] ?? (sl.beat ? positions[sl.beat] : undefined);
-        const label = sl.beat ? 'Add a scene to this beat' : 'Add a scene';
+        const label = sl.beat ? 'Add a scene to this sequence' : 'Add a scene';
         return (
           <button key={sl.key} type="button" data-beat-slot={sl.beat ?? 'lead'} title={label} aria-label={label}
             onPointerDown={(e) => e.stopPropagation()}
@@ -3376,7 +3453,7 @@ export function SandboxBoard({
         if (!spot) return null;
         const sp = spot;
         return (
-          <button type="button" data-thread-plus={sp.key} title={onInsertBeatBetween ? undefined : "Add a scene here"} aria-label={onInsertBeatBetween ? "Add a scene or a beat here" : "Add a scene here"}
+          <button type="button" data-thread-plus={sp.key} title={onInsertBeatBetween ? undefined : "Add a scene here"} aria-label={onInsertBeatBetween ? "Add a scene or a sequence here" : "Add a scene here"}
             onMouseEnter={() => { if (cardHoverTimer.current) { window.clearTimeout(cardHoverTimer.current); cardHoverTimer.current = null; } if (lineHoverTimer.current) { window.clearTimeout(lineHoverTimer.current); lineHoverTimer.current = null; } }}
             onMouseLeave={() => { hoverLine(null); hoverCard(null); }}
             onPointerDown={(e) => e.stopPropagation()}
@@ -3403,7 +3480,7 @@ export function SandboxBoard({
             </button>
             {onInsertBeatBetween && (
               <button type="button" role="menuitem" data-plus-pick="beat" onClick={() => pick('beat')} onMouseEnter={(e) => hi(e, true)} onMouseLeave={(e) => hi(e, false)} style={row}>
-                <span style={{ width: 9, height: 9, borderRadius: 2, background: '#5b21b6', flexShrink: 0 }} />Beat
+                <span style={{ width: 9, height: 9, borderRadius: 2, background: '#5b21b6', flexShrink: 0 }} />Sequence
                 <span style={{ marginLeft: 'auto', fontSize: 11, color: dark ? '#8a8a93' : '#8a8578' }}>takes the scenes after it</span>
               </button>
             )}
@@ -3455,6 +3532,9 @@ export function SandboxBoard({
                 peerRead={slide?.id === 'peer' ? { text: peerReads?.[it.id]?.text ?? '', busy: peerAskBusy === it.id, note: peerCardNote?.cardId === it.id ? peerCardNote.text : undefined } : undefined}
                 onPlace={onPlaceCard && it.kind === 'card' ? () => onPlaceCard(it.id) : undefined}
                 // A world entry turns back into a sticky too (Ben, 2026-10-31).
+                // Only with something the menu can do: a read-only board (the
+                // desktop's share link, SharedSandbox) has no handlers at all.
+                onMore={it.kind === 'card' && (it.entity.type === 'event' || it.entity.type === 'sequence') && !writing && (onSetColor || onDemoteCard || onDeleteCard || onToSequence || onToScene || onHeaderWord) ? (at) => setCardMenu({ id: it.id, at }) : undefined}
                 onDemote={onDemoteCard && !(it.kind === 'card' && it.entity.type === 'arc') ? () => onDemoteCard(it.id, positionsRef.current[it.id]) : undefined}
                 onToSequence={onToSequence && it.kind === 'card' && it.entity.type === 'event' ? () => onToSequence(it.id) : undefined}
                 extra={focusExtra?.(it.id)}
@@ -3477,7 +3557,7 @@ export function SandboxBoard({
                   setEditingSat(DRAFT_LINE_ID);
                 } : undefined}
                 onEditBody={onEditDescription ? (text) => onEditDescription(it.id, text) : undefined}
-                onEditTitle={onEditTitle && it.kind === 'card' && it.entity.type !== 'sequence' ? (text) => onEditTitle(it.id, text) : undefined}
+                onEditTitle={onEditTitle && it.kind === 'card' ? (text) => onEditTitle(it.id, text) : undefined}
                 kindPick={it.kind === 'world' ? (onSetWorldKind
                   ? <KindPick value={it.entry.kind || 'other'} dark={dark} options={WORLD_KIND_OPTIONS} title="What kind of world card this is" onPick={(o) => onSetWorldKind(it.id, o.worldKind)} />
                   : undefined) : undefined}
@@ -3537,7 +3617,7 @@ export function SandboxBoard({
                 </span>
               );
             })()}
-            {it.kind === 'card' && <IndexCard entity={it.entity} attached={it.attached} dark={dark} orderNo={scenesMode && runIndex.has(it.id) ? runIndex.get(it.id)! + 1 : templateNo.get(it.id)} frameColor={colorIn(it.entity, paintSetId)} dotColor={colorIn(it.entity, colorSetId)} dim={dimOf(it.entity)} stripe={it.entity.type === 'event' ? (String((it.entity as any).beat_color ?? '') || undefined) : undefined} stripeTag={stripPick?.tags?.get(it.id)} tagColor={stripPick?.color} dots={sceneDots?.get(it.id)} place={scenePlace?.get(it.id)} colorSet={labelSet} onColor={onSetColor && (it.entity.type === 'event' || it.entity.type === 'sequence') ? (c) => onSetColor(it.id, c) : undefined} unfolded={(showStickies || !!openStickies?.has(it.id)) && unfolded.some((u) => u.parent === it.id)}
+            {it.kind === 'card' && <IndexCard entity={it.entity} attached={it.attached} dark={dark} orderNo={scenesMode && runIndex.has(it.id) ? runIndex.get(it.id)! + 1 : templateNo.get(it.id)} frameColor={colorIn(it.entity, paintSetId)} dotColor={colorIn(it.entity, colorSetId)} dim={dimOf(it.entity)} stripe={it.entity.type === 'event' ? (String((it.entity as any).beat_color ?? '') || undefined) : undefined} stripeTag={stripPick?.tags?.get(it.id)} tagColor={stripPick?.color} dots={sceneDots?.get(it.id)} place={scenePlace?.get(it.id)} colorSet={labelSet} onColor={onSetColor && (it.entity.type === 'event' || it.entity.type === 'sequence') ? (c) => onSetColor(it.id, c) : undefined} cast={it.entity.type === 'event' ? castByScene.get(it.id) : undefined} onMenu={!focused && (it.entity.type === 'event' || it.entity.type === 'sequence') && (onSetColor || onDemoteCard || onDeleteCard) ? (at) => { setStickyMenu(null); setCardMenu({ id: it.id, at }); } : undefined} unfolded={(showStickies || !!openStickies?.has(it.id)) && unfolded.some((u) => u.parent === it.id)}
               point={columns ? 'down' : scenesMode ? 'right' : beatPoint.get(it.id)} plainSize={scenesMode && it.entity.type !== 'character'} forceSize={tlLayout?.get(it.id) ?? (charactersMode && it.entity.type === 'character' ? { w: CHAR_W, h: sizedCard(it.entity).h } : undefined)} onResize={onStickyResize && (it.entity.type === 'event' || it.entity.type === 'character') && !scenesMode && !focused && !charactersMode && !worldMode ? (size) => onStickyResize(it.id, size) : undefined} />}
             {it.kind === 'card' && (it.entity.type === 'event' || (onPlaceBeat && it.entity.type === 'sequence' && !(it.entity as any).beat_done)) && onReorderScene && !focused && !scenesMode && !charactersMode && !worldMode && (() => {
               // The dot only shows near the card's right edge, in the card's
@@ -3960,6 +4040,26 @@ export function SandboxBoard({
             onUngroup={it.at.startsWith('group:') && onUngroupSticky ? () => onUngroupSticky(it.id, it.at.slice('group:'.length)) : undefined}
             onDelete={() => onStickyDelete?.(it.id)}
             onClose={closeStickyMenu}
+          />
+        );
+      })()}
+      {cardMenu && (!focused || focused.id === cardMenu.id) && (() => {
+        const it = items.find((x) => x.id === cardMenu.id);
+        if (!it || it.kind !== 'card' || (it.entity.type !== 'event' && it.entity.type !== 'sequence')) return null;
+        const isSeq = it.entity.type === 'sequence';
+        return (
+          <CardMenu
+            at={cardMenu.at} dark={dark} kind={isSeq ? 'sequence' : 'scene'}
+            word={isSeq ? headerKicker(it.entity as any) : undefined} onWord={isSeq && onHeaderWord ? (w) => onHeaderWord(it.id, w) : undefined}
+            color={isSeq ? undefined : colorIn(it.entity, colorSetId)} palette={isSeq ? undefined : LABEL_PALETTE} onColor={!isSeq && onSetColor ? (c) => onSetColor(it.id, c) : undefined}
+            onTurnInto={{
+              ...(isSeq && onToScene ? { scene: () => onToScene(it.id) } : null),
+              ...(!isSeq && onToSequence ? { sequence: () => onToSequence(it.id) } : null),
+              ...(onDemoteCard ? { sticky: () => onDemoteCard(it.id, positionsRef.current[it.id]) } : null),
+            }}
+            loses={onDemoteCard ? losesOnDemote(it, edges, items) : undefined}
+            onDelete={onDeleteCard ? () => onDeleteCard(it.id) : undefined}
+            onClose={closeCardMenu}
           />
         );
       })()}

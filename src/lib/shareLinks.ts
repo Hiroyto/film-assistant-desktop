@@ -26,12 +26,12 @@ export type {
 } from './shareSnapshot';
 export { buildSharedBoard, buildSharedSandbox, isEmptySnapshot } from './shareSnapshot';
 
-/** THE SHARE BUTTON, OFF FOR NOW (2026-12-09, the writer's call): the
- *  corkboard's and the Sandbox's "Share" and the dialog behind them stay out
- *  of the toolbar until this is true again. The lib, the /share/:token page
- *  and the Lambda are untouched; links already made keep working. Typed as
- *  boolean so the pages' conditions stay ordinary, not constant. */
-export const SHARE_LINKS_ENABLED: boolean = false;
+/** THE SHARE BUTTON: the corkboard's and the Sandbox's "Share" and the dialog
+ *  behind them. Hidden from 2026-12-09 (the writer's call) and back on
+ *  2026-12-15; false hides them again. The lib, the /share/:token page and the
+ *  Lambda never depended on it. Typed as boolean so the pages' conditions stay
+ *  ordinary, not constant. */
+export const SHARE_LINKS_ENABLED: boolean = true;
 
 export const SHARE_SCOPES: Array<{ id: ShareScope; label: string; blurb: string }> = [
   { id: 'board', label: 'Board only', blurb: 'Your board as you arranged it: cards, beats and stickies.' },

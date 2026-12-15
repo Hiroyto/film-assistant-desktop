@@ -94,6 +94,8 @@ describe('SharedSandbox', () => {
     expect(stage().getAttribute('data-focused')).toBe('e1');
     expect(screen.getAllByText(/Voss finds nothing\./).length).toBeGreaterThan(0);
     nothingEditable();
+    // Sem o "More" do card aberto: o menu dele não teria nada a fazer aqui.
+    expect(document.querySelector('[data-focus-more]')).toBeNull();
     act(() => { window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); });
     expect(stage().getAttribute('data-focused')).toBeNull();
   });

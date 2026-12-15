@@ -13,7 +13,8 @@ import axios from 'axios';
 import { User } from '../models/user';
 import { ErrorModal } from './ui/ErrorModal';
 import { useError } from './Error/useError';
-import { markStoryWorkflow, resolveStoryWorkflow } from '../lib/storyWorkflows';
+import { markStoryWorkflow } from '../lib/storyWorkflows';
+import { boardPath } from '../lib/boardRoute';
 import { isLocalFirst } from '../lib/localFirst';
 import { brainstormForBuild, MIN_BUILD_CHARS } from '../lib/brainstormSeed';
 import { saveStory } from '../features/story-workspace/model/storySave';
@@ -94,9 +95,6 @@ export function HomePage(props: HomePageProps) {
     setUser,
     signOut,
     token,
-    data,
-    setData,
-    debouncedSave
   } = useContext(UserContext);
 
   const navigate = useNavigate();
@@ -299,7 +297,7 @@ export function HomePage(props: HomePageProps) {
       // project diverged — data orphaned, blank on re-entry.
       ...(data?.storyId ? { storyId: data.storyId } : {}),
       // Which pathway this story opens in (outline editor vs corkboard).
-      workflow: data?.workflow ?? 'outline',
+      workflow: 'freeform',
       M: "", T: "", G: "", CQ: "", SUM: "", BRAINSTORM: "", S1: "", S2: "", S3: "", S4: "", S5: "", S6: "", S7: "", S8: "", S9: ""
     };
     try {
@@ -330,13 +328,6 @@ export function HomePage(props: HomePageProps) {
               works: res.data.body.works,
             };
           });
-        }
-
-        if (res.data.body?.storyId) {
-          setData((prev: any) => ({
-            ...prev,
-            storyId: res.data.body.storyId,
-          }));
         }
 
       } else {
@@ -413,7 +404,8 @@ export function HomePage(props: HomePageProps) {
     file?: File;
   };
 
-  // Creates the story record then forks by workflow: outline → the structured
+  // Creates the story record. Every story is a board story (FIL-733); the
+  // outline fork below is history. Was: forks by workflow: outline → the structured
   // editor at /home (existing behavior); freeform → the corkboard at
   // /freeform/:storyId. Freeform stories live in the same works registry
   // (same grid, same limit) — their actual story data lives in the freeform
@@ -434,20 +426,20 @@ export function HomePage(props: HomePageProps) {
       hour12: true
     }).replace(/:/g, '-');
 
-    const newTitle = `Story ${timestamp}`;
     const newStoryId = `story_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
 
     const newData = {
       title: form.title || `Untitled Story ${timestamp}`,
       storyId: newStoryId,
-      workflow: form.workflow,
+      workflow: 'freeform' as const,
       BRAINSTORM: "",
       M: "", T: "", G: "", CQ: "", SUM: "",
       S1: "", S2: "", S3: "", S4: "", S5: "",
       S6: "", S7: "", S8: "", S9: ""
     };
 
-    if (form.workflow === 'freeform') {
+    // Every story is a board story (FIL-733): the outline fork is gone.
+    {
       // FIL-514: seed the corkboard braindump ONLY from pendingBrainstormRef
       // (set by "Build Your Story"). "Start blank" / "+ New Story" leave it
       // empty, so they open a blank corkboard instead of inheriting the rotating
@@ -529,18 +521,8 @@ export function HomePage(props: HomePageProps) {
         }
       }
     }
-
-    setData(newData);
-    debouncedSave(newData);
-    createNewStory(newData);
-
-    navigate('/home');
-    toast.success(`Created new story: ${newTitle}`);
-    return true;
   }, [
     canCreateStory,
-    setData,
-    debouncedSave,
     createNewStory,
     navigate,
     token,
@@ -556,27 +538,14 @@ export function HomePage(props: HomePageProps) {
   // LOAD EXISTING STORY
   // ============================================================
   const handleLoadStory = useCallback((storyId: string) => {
-    const storyData = user?.works?.[storyId];
-
-    if (!storyData) {
+    if (!user?.works?.[storyId]) {
       toast.error('Story not found');
       return;
     }
-
-    // Freeform stories open on the corkboard — their state lives in the
-    // freeform backend, not the outline editor's data context.
-    if (resolveStoryWorkflow(storyData, storyId) === 'freeform') {
-      navigate(`/freeform/${storyId}`);
-      return;
-    }
-
-    setData(storyData);
-    debouncedSave(storyData);
-
-    // Navigate to main editor
-    navigate('/home');
-    toast.success(`Loaded story: ${storyData.title}`);
-  }, [user, setData, debouncedSave, navigate]);
+    // Every story opens on the board (FIL-733). The old outline editor is
+    // retired, whatever the record's workflow field says.
+    navigate(boardPath(storyId));
+  }, [user, navigate]);
 
   const boardSummaries = useBoardSummaries(token, user?.works);
 

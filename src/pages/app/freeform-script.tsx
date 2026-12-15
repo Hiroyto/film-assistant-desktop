@@ -17,6 +17,7 @@
 // only regions whose HTML changed (3s idle debounce + Ctrl+S/toolbar + tab
 // hide). Extraction wiring is a later increment (design doc build step 4).
 
+import { hoistTitlePage } from '../../lib/titlePageHoist';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useParams, useNavigate, useSearchParams } from 'react-router-dom';
@@ -28,6 +29,7 @@ import { DOMSerializer } from '@tiptap/pm/model';
 import { Plugin, PluginKey } from '@tiptap/pm/state';
 import ScriptEditor from '../../components/Scripts/ScriptEditor';
 import { FdxCoworkLockBar, useFdxCoworkLock } from '../../components/widgets/FdxCoworkLockBar';
+import { fdxFilePagesFor, fdxScriptOrderFor } from '../../lib/fdxSync';
 import {
   listProjectEntities,
   listBraindumps,
@@ -252,7 +254,9 @@ function tagFirstParagraph(html: string, eventId: string): string {
 }
 
 // ---- Left navigator model: the outline in shell form ------------------------
-type NavScene = { eventId: string; scNo: number; title: string };
+// note: why a scene the cowork file keeps is not on the board (card in the
+// Trash, parked, backstory); shown beside the title, never part of it.
+type NavScene = { eventId: string; scNo: number; title: string; note?: string };
 type NavSection = { seqId: string | null; title: string; color: string; scenes: NavScene[] };
 // A sequence that exists on the board with NO scenes yet. The navigator used
 // to build sections by walking the SPINE, so an empty sequence never appeared
@@ -970,6 +974,9 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
   const coworkLock = useFdxCoworkLock(storyId);
   const coworkReadOnlyRef = useRef(coworkLock.readOnly);
   coworkReadOnlyRef.current = coworkLock.readOnly;
+  // While locked, the file's scene order (lib/fdxSync): the load rebuilds when
+  // it changes. Recomputed on every engine emit (useFdxCoworkLock subscribes).
+  const fileOrderKey = coworkLock.readOnly && storyId && !scopeSceneId ? (fdxScriptOrderFor(storyId) ?? []).join('|') : '';
   const saveTimerRef = useRef<number | null>(null);
   // Save freeze for the carve window: a queued debounced save walking the
   // PRE-reload document re-persists stale scratch right after the carve
@@ -1043,13 +1050,23 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
           ]);
         }
         if (cancelled || !entities) return;
-        // Parked scenes are not in the script; a scoped editor holds only
-        // its one scene (characters and the rest stay for autofill).
+        // COWORK LOCK, part 2: while the cowork is locked the FILE is the
+        // screenplay. Scene set and order come from the cowork's scene map, in
+        // file order, not from the board's edges, so moving, trashing, parking
+        // or "backstory"-ing a card on the board no longer reshapes the script.
+        // null = follow the board (no cowork, editing unlocked, scoped editor,
+        // or the first sync hasn't landed yet).
+        const lockedHere = !scopeSceneId && coworkReadOnlyRef.current;
+        const fileOrder = lockedHere ? fdxScriptOrderFor(storyId) : null;
+        const fileIds = new Set(fileOrder ?? []);
+        // Parked scenes are not in the script (unless the file still has them);
+        // a scoped editor holds only its one scene (characters and the rest
+        // stay for autofill).
         entities = {
           ...entities,
           entities: entities.entities.filter((e: ProjectEntity) => scopeSceneId
             ? ((e.type !== 'event' && e.type !== 'sequence') || e.id === scopeSceneId)
-            : (e as any).state !== 'parked'),
+            : (e as any).state !== 'parked' || fileIds.has(e.id)),
         };
         setGraphData(entities); // proxy/full cards read this; refreshed on open
         void saveStoredGraph(storyId, { payload: entities }); // FIL-518: keep the shelf warm
@@ -1064,7 +1081,10 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
         const staleByEvent = new Map(
           stexts.sceneTexts.filter((s) => s.eventId !== '__scratch__').map((s) => [s.eventId, s.stale === true]),
         );
-        let scratchHtml = scopeSceneId ? '' : (stexts.sceneTexts.find((s) => s.eventId === '__scratch__')?.html ?? '');
+        // Locked: no scratch. It is text typed HERE, which the file
+        // doesn't have, and its carve reconciliation below would write scene
+        // texts behind the lock. It comes back, untouched, once editing unlocks.
+        let scratchHtml = scopeSceneId || lockedHere ? '' : (stexts.sceneTexts.find((s) => s.eventId === '__scratch__')?.html ?? '');
 
         // ---- Scratch reconciliation (refresh-proof) ----
         // Seed the extracted-hash set from the STORED scratch braindump prose:
@@ -1189,19 +1209,29 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
             .filter((c: any) => c.name),
         );
 
-        const events = entities.entities.filter(
-          (e: ProjectEntity) => e.type === 'event' && !e.deleted_at && e.narrative_status !== 'backstory' && !retiredIds.has(e.id),
-        );
-        // Same told order as the board's spine + SC numbers (orderSpineUnits),
-        // so the navigator can never disagree with the outline it mirrors.
-        const spine = toldOrderEvents(
-          entities.entities.filter((e: ProjectEntity) => !e.deleted_at && !retiredIds.has(e.id)
-            && !(e.type === 'event' && e.narrative_status === 'backstory')),
-          entities.edges?.precedes ?? [],
-          entities.edges?.contains ?? [],
-          (entities.edges as any)?.sequence_precedes ?? [],
-          (entities.edges as any)?.cross_precedes ?? [],
-        ).filter((e: ProjectEntity) => events.some((x: ProjectEntity) => x.id === e.id));
+        let spine: ProjectEntity[];
+        if (fileOrder) {
+          // The file's order, whatever the board says. A card the board trashed,
+          // parked or marked backstory keeps its scene here: the file has it.
+          const entityById = new Map(entities.entities.map((e: ProjectEntity) => [e.id, e]));
+          spine = fileOrder
+            .map((id) => entityById.get(id))
+            .filter((e): e is ProjectEntity => !!e && e.type === 'event');
+        } else {
+          const events = entities.entities.filter(
+            (e: ProjectEntity) => e.type === 'event' && !e.deleted_at && e.narrative_status !== 'backstory' && !retiredIds.has(e.id),
+          );
+          // Same told order as the board's spine + SC numbers (orderSpineUnits),
+          // so the navigator can never disagree with the outline it mirrors.
+          spine = toldOrderEvents(
+            entities.entities.filter((e: ProjectEntity) => !e.deleted_at && !retiredIds.has(e.id)
+              && !(e.type === 'event' && e.narrative_status === 'backstory')),
+            entities.edges?.precedes ?? [],
+            entities.edges?.contains ?? [],
+            (entities.edges as any)?.sequence_precedes ?? [],
+            (entities.edges as any)?.cross_precedes ?? [],
+          ).filter((e: ProjectEntity) => events.some((x: ProjectEntity) => x.id === e.id));
+        }
 
         // ---- Left navigator: sequences group their member scenes (one section
         // per sequence at its first occurrence in the spine, same semantics as
@@ -1216,9 +1246,30 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
         const sections: NavSection[] = [];
         const sectionBySeq = new Map<string, NavSection>();
         const statuses = new Map<string, SceneStatus>();
+        // A scene's pages. Following the file, the file's own pages first (the
+        // server can lag behind it: a card in the Trash the engine no longer
+        // writes, a card just restored); the server's otherwise.
+        const filePages = new Map<string, string | null>();
+        const pagesFor = (id: string): string | undefined => {
+          if (fileOrder) {
+            if (!filePages.has(id)) filePages.set(id, fdxFilePagesFor(storyId, id));
+            const f = filePages.get(id);
+            if (f) return f;
+          }
+          return savedByEvent.get(id);
+        };
         spine.forEach((ev, i) => {
-          const row: NavScene = { eventId: ev.id, scNo: i + 1, title: ev.working_title ?? 'Untitled scene' };
-          const sid = seqOfEvent.get(ev.id) ?? null;
+          // Following the file, a scene whose card left the board says so
+          // (the file still has it, so the script keeps it).
+          const note = !fileOrder ? undefined
+            : ev.deleted_at ? 'card in Trash'
+            : (ev as any).state === 'parked' ? 'card parked'
+            : ev.narrative_status === 'backstory' ? 'backstory on the board'
+            : undefined;
+          const row: NavScene = { eventId: ev.id, scNo: i + 1, title: ev.working_title ?? 'Untitled scene', ...(note ? { note } : {}) };
+          // Following the file, the rail is one flat list in file order: the
+          // board's beats group by board order, which the file doesn't share.
+          const sid = fileOrder ? null : seqOfEvent.get(ev.id) ?? null;
           if (sid) {
             const existing = sectionBySeq.get(sid);
             if (existing) { existing.scenes.push(row); }
@@ -1226,7 +1277,7 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
               const seqEnt = seqById.get(sid);
               const sec: NavSection = {
                 seqId: sid,
-                title: seqEnt?.working_title ?? seqEnt?.working_name ?? 'Beat',
+                title: seqEnt?.working_title ?? seqEnt?.working_name ?? 'Sequence',
                 color: ((seqEnt?.color ?? '') as string).trim() || BEAT_PURPLE,
                 scenes: [row],
               };
@@ -1240,7 +1291,12 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
           }
           statuses.set(
             ev.id,
-            savedByEvent.has(ev.id)
+            // Following the file: the pages shown are the file's, so a scene
+            // with pages is written, and no cleared-scene decision is offered
+            // (the file decides the scenes).
+            fileOrder
+              ? (pagesFor(ev.id) ? (staleByEvent.get(ev.id) ? 'stale' : 'written') : 'unwritten')
+              : savedByEvent.has(ev.id)
               ? (staleByEvent.get(ev.id) ? 'stale' : 'written')
               // Cleared = the writer emptied this scene's pages and has not
               // yet decided keep-vs-trash (red dot, FIL-520 round 4). A
@@ -1256,8 +1312,8 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
         // EMPTY SEQUENCES (2026-09-08). The walk above only emits a section
         // where a scene occurs, so sequences with no scenes vanish. Insert
         // them at their own rank in the sequence chain, which is where the
-        // writer sees them on the board.
-        {
+        // writer sees them on the board. (Not while following the file.)
+        if (!fileOrder) {
           const seqPre = ((entities.edges as any)?.sequence_precedes ?? []) as { from: string; to: string }[];
           const nextOf = new Map(seqPre.map((e) => [e.from, e.to]));
           const heads = new Set(seqById.keys());
@@ -1277,7 +1333,7 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
             const ent = seqById.get(id);
             const sec: NavSection = {
               seqId: id,
-              title: (ent?.working_title ?? ent?.working_name ?? 'Beat') as string,
+              title: (ent?.working_title ?? ent?.working_name ?? 'Sequence') as string,
               color: (((ent?.color ?? '') as string).trim() || BEAT_PURPLE),
               scenes: [],
             };
@@ -1293,7 +1349,8 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
         // scene sorted by whichever scene happened to precede it and the empty
         // sequence fell to the tail, so the board and the rail disagreed about
         // the same placement (Ben, 2026-09-08). Honour the cross edges here.
-        {
+        // (Not while following the file: there are no beat sections.)
+        if (!fileOrder) {
           const cross = ((entities.edges as any)?.cross_precedes ?? []) as { from: string; to: string }[];
           const idxOfSeq = (id: string) => sections.findIndex((x) => x.seqId === id);
           const idxOfEventSec = (id: string) => sections.findIndex((x) => x.scenes.some((sc) => sc.eventId === id));
@@ -1328,7 +1385,7 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
           const title = ev.working_title ?? 'Untitled scene';
           let regionHtml = '';
           let persisted = '';
-          const saved = savedByEvent.get(ev.id);
+          const saved = pagesFor(ev.id); // following the file: the file's pages first
           if (saved) {
             regionHtml = tagFirstParagraph(saved, ev.id);
             persisted = regionHtml;
@@ -1360,6 +1417,13 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
           baseline.set(ev.id, persisted);
           if (regionHtml) parts.push(regionHtml);
         });
+
+        // The title page is always first (FIL-749). It is stored at the head
+        // of whichever scene was first when it was written, so a reorder
+        // carries it mid-script; lift it back to the head of the document.
+        // The two regions then differ from their baselines, so the next save
+        // stores the title page with the new first scene.
+        parts.splice(0, parts.length, ...hoistTitlePage(parts));
 
         // Settled snapshot for the OPEN TAIL (§2b, FIL-520 round 4): EVERY
         // rendered scene's blocks as loaded, keyed by scene. Content hashes
@@ -1422,7 +1486,7 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
         // sibling pairs): the guard survives the round trip and carve
         // polling resumes. Stale markers (>10 min) drop.
         try {
-          const raw = scopeSceneId ? null : localStorage.getItem(`ff-scratch-inflight-${storyId}`);
+          const raw = scopeSceneId || lockedHere ? null : localStorage.getItem(`ff-scratch-inflight-${storyId}`);
           if (raw && !scratchEnqueuedRef.current) {
             const m = JSON.parse(raw);
             // A marker whose generation already LANDED is settled business:
@@ -1455,7 +1519,11 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
       }
     })();
     return () => { cancelled = true; };
-  }, [storyId, reloadTick]);
+    // coworkLock.readOnly: locking or unlocking switches the script between
+    // the file's order and the board's, so the document is rebuilt; and while
+    // locked, so does a new file order (first sync landing, scenes moved,
+    // added or removed in the file).
+  }, [storyId, reloadTick, coworkLock.readOnly, fileOrderKey]);
 
   // ---- The document walker: ONE pass shared by saves, extraction texts and
   // the scratch/tail routing, so every consumer agrees on what is bound and
@@ -1761,11 +1829,13 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
     try { localStorage.removeItem(inflightKey); } catch { /* ignore */ }
   }, [inflightKey]);
 
-  const runSave = useCallback(async () => {
+  // Resolves true when nothing is left unsaved (the relock waits on it).
+  const runSave = useCallback(async (): Promise<boolean> => {
     const a = authRef.current;
-    if (!a || !storyId) return;
-    if (coworkReadOnlyRef.current) return; // cowork lock: nothing persists from here
-    if (carvingRef.current) return; // carve window: the document is mid-rebind
+    if (!a || !storyId) return false;
+    if (coworkReadOnlyRef.current) return true; // cowork lock: nothing persists from here
+    if (carvingRef.current) return false; // carve window: the document is mid-rebind
+    let ok = true;
     // Degraded walks still save — from the snapshot, never the truncation.
     const { collected, degraded } = reliableCollect();
     const { regions, ledgers, unboundHtml, unboundText, scratchLedger } = collected;
@@ -1777,6 +1847,7 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
         scratchBaselineRef.current = unboundHtml;
       } catch (e) {
         console.warn('[freeform-script] scratch save failed', e);
+        ok = false;
       }
     }
     const dirty: Array<{ eventId: string; html: string }> = [];
@@ -1835,10 +1906,11 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
           console.info('[freeform-script] whole-scene deletion persisted (pages cleared)', { eventId, emptied });
         } catch (e) {
           console.warn('[freeform-script] whole-scene clear failed (will retry next save)', e);
+          ok = false;
         }
       }
     }
-    if (dirty.length === 0) { setSaveState((s) => (s === 'dirty' ? 'saved' : s)); return; }
+    if (dirty.length === 0) { setSaveState((s) => (s === 'dirty' ? 'saved' : s)); return ok; }
     setSaveState('saving');
     try {
       for (const { eventId, html } of dirty) {
@@ -1880,11 +1952,41 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
         return next;
       });
       setSaveState('saved');
+      return ok;
     } catch (e) {
       console.warn('[freeform-script] save failed', e);
       setSaveState('error');
+      return false;
     }
   }, [storyId, reliableCollect]);
+
+  // "Back to read-only" rebuilds the document in the file's order (the load
+  // effect depends on the lock), so unsaved text would be thrown away with the
+  // old document. Freeze the editors (no keystroke lands mid-flush), flush, and
+  // lock only when the save came back clean. A failed save keeps editing on,
+  // with the save error showing; a carve in progress is waited out.
+  const relockingRef = useRef(false);
+  const [relockNote, setRelockNote] = useState<string | null>(null);
+  const relockSafely = useCallback(async () => {
+    if (relockingRef.current) return;
+    relockingRef.current = true;
+    setRelockNote(null);
+    const eds = getAllEditorsRef.current?.() ?? [];
+    for (const ed of eds) { if (!ed.isDestroyed) ed.setEditable(false); }
+    try {
+      for (let attempt = 0; ; attempt++) {
+        if (saveTimerRef.current) { window.clearTimeout(saveTimerRef.current); saveTimerRef.current = null; }
+        if (await runSave()) { coworkLock.relock(); return; }
+        if (!carvingRef.current || attempt >= 10) break;
+        await new Promise((r) => window.setTimeout(r, 1500)); // a carve rebinds in seconds
+      }
+      for (const ed of eds) { if (!ed.isDestroyed) ed.setEditable(true); }
+      setRelockNote('Not back to read-only yet: some text has not saved. Copy it somewhere safe, then try again.');
+    } finally {
+      relockingRef.current = false;
+    }
+  }, [coworkLock, runSave]);
+  const lockForBar = useMemo(() => ({ ...coworkLock, relock: () => { void relockSafely(); } }), [coworkLock, relockSafely]);
 
   // ---- Scene-exit extraction trigger (design doc build step 4) --------------
   // A scene whose region text changed extracts when the writer's attention
@@ -1951,6 +2053,10 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
     const a = authRef.current;
     const enq = scratchEnqueuedRef.current;
     if (!a || !storyId || !enq) return;
+    // Cowork lock: the document follows the file and holds no scratch, so a
+    // carve here would read "prefix mismatch" and drop the generation. It
+    // waits (marker and guard kept) and resumes once editing unlocks.
+    if (coworkReadOnlyRef.current) return;
     // A degraded walk must never drive the carve: the prefix-compare would
     // read truncation as "writer edited the snapshot" and wrongly retire
     // minted cards. Retry later / at next load instead.
@@ -2116,6 +2222,13 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
   const scratchPollRef = useRef<number | null>(null);
   const pollCarve = useCallback(async (attempt = 0) => {
     if (!scratchEnqueuedRef.current) { clearInflight(); return; }
+    if (coworkReadOnlyRef.current) {
+      // Paused by the cowork lock (see attemptScratchRebuild): keep checking
+      // without spending attempts, so the guard is not released meanwhile.
+      if (scratchPollRef.current) window.clearTimeout(scratchPollRef.current);
+      scratchPollRef.current = window.setTimeout(() => { void pollCarve(attempt); }, 15000);
+      return;
+    }
     await attemptScratchRebuild();
     const still = scratchEnqueuedRef.current;
     if (!still) { clearInflight(); return; }
@@ -2474,7 +2587,7 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
     try {
       const res = await requestScreenplayNotes({ projectId: storyId, cardId: seqId, focalId: title, focalType: 'sequence' }, a.token);
       if (res.skipped) {
-        setNotesError(res.reason ?? 'This beat has no pages to note on yet.');
+        setNotesError(res.reason ?? 'This sequence has no pages to note on yet.');
       } else {
         const fresh = res.notes ?? [];
         setAllNotes((cur) => [...cur.filter((n) => !(n.mode === 'sequence' && n.seq_id === seqId)), ...fresh]);
@@ -3310,11 +3423,23 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
     setProxyCard(null);
     setSeqCardIdx(null);
   }, []);
+  // Cowork lock: the file decides which scenes the screenplay has, so a new
+  // scene is written in the file, not declared here.
   const openSceneNamer = useCallback((seqId: string, top: number) => {
+    if (coworkReadOnlyRef.current) return;
     clearHoverCards();
     setPendingScene({ seqId, afterEventId: null, title: '', description: '', top, step: 'name', fixed: true });
   }, [clearHoverCards]);
+  // A scene form or the placing wall left open across "Back to read-only"
+  // closes with the lock (the confirm paths below refuse too).
+  useEffect(() => {
+    if (!coworkLock.readOnly) return;
+    setPendingScene(null);
+    setPlacingScene(null);
+    setWallOpen(false);
+  }, [coworkLock.readOnly]);
   const openScenePlacer = useCallback((top: number) => {
+    if (coworkReadOnlyRef.current) return;
     clearHoverCards();
     setPendingScene({ seqId: null, afterEventId: null, title: '', description: '', top, step: 'name', fixed: false });
   }, [clearHoverCards]);
@@ -3327,6 +3452,7 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
     const a = authRef.current;
     const base = pendingScene;
     if (!a || !storyId || !base) return;
+    if (coworkReadOnlyRef.current) return; // cowork lock: the file decides the scenes
     const pend: PendingScene = slot ? { ...base, seqId: slot.seqId, afterEventId: slot.after } : base;
     const t = pend.title.trim();
     if (!t) return;
@@ -3424,6 +3550,7 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
     const a = authRef.current;
     const pend = pendingScene;
     if (!a || !storyId || !pend) return;
+    if (coworkReadOnlyRef.current) return; // cowork lock: the file decides the scenes
     const t = pend.title.trim() || 'Untitled scene';
     setConfirmBusy(true);
     try {
@@ -3455,6 +3582,7 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
     const card = placingScene;
     setWallOpen(false);
     if (!a || !storyId || !card) return;
+    if (coworkReadOnlyRef.current) return; // cowork lock: the file decides the scenes
     try {
       await placeStagedCard(
         {
@@ -3701,8 +3829,11 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
       {/* FOCUS (script-only view): the bar folds away by animating its grid
           row to 0fr; clipped only while folded or moving, so its menus can
           still drop below it. */}
+      {/* Above the element toolbar (sticky, z 100): the Peer and Export menus
+          drop down out of this bar and over it. At 20 the toolbar's labels
+          showed through the menu (FIL-735). */}
       <div
-        style={{ display: 'grid', gridTemplateRows: isFullscreen ? '0fr' : '1fr', transition: `grid-template-rows ${FOCUS_MS}ms ${FOCUS_EASE}`, flexShrink: 0, position: 'relative', zIndex: 20 }}
+        style={{ display: 'grid', gridTemplateRows: isFullscreen ? '0fr' : '1fr', transition: `grid-template-rows ${FOCUS_MS}ms ${FOCUS_EASE}`, flexShrink: 0, position: 'relative', zIndex: 110 }}
         onTransitionEnd={(e) => { if (e.target === e.currentTarget) setChromeClipped(isFullscreen); }}
         aria-hidden={isFullscreen || undefined}
       >
@@ -3877,7 +4008,7 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
           <div data-tour="script-peer-seg" style={{ position: 'relative', display: 'inline-flex' }}>
           <div className="ff-tb-seg" style={{ borderColor: theme === 'dark' ? 'rgba(84,191,219,0.4)' : 'rgba(15,127,159,0.4)', borderRadius: 999 }}>
             <HoverTip
-              text="Coverage across the scenes you have written: where your pages do what the card says they are meant to do, and where they come apart. Read one scene, its beat, or the whole draft."
+              text="Coverage across the scenes you have written: where your pages do what the card says they are meant to do, and where they come apart. Read one scene, its sequence, or the whole draft."
               placement="bottom-left"
               accent={PEER_BLUE}
               width={240}
@@ -3950,8 +4081,15 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
                       onClick={() => { if (!activeWritable || !activeSceneId) return; setPeerMenuOpen(false); void readScene(activeSceneId); }}
                       className="ff-peer-menu-item" style={itemStyle(!!activeWritable)}
                       title={activeWritable ? undefined : 'Write the scene first, then the peer can read it'}
+                      aria-disabled={!activeWritable}
                     >
-                      {gl}Read this scene<span style={scope}>{activeMeta ? `SC ${String(activeMeta.scNo).padStart(2, '0')}` : ''}</span>
+                      {gl}
+                      <span style={{ display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0 }}>
+                        <span>Read this scene</span>
+                        {/* Greyed out with no reason read as broken (FIL-735). */}
+                        {!activeWritable && <span data-peer-scene-hint style={{ fontSize: 11, fontWeight: 500, color: theme === 'dark' ? '#8a8a93' : '#736b5e' }}>{activeSceneId ? 'Write this scene first.' : 'Click into a scene first.'}</span>}
+                      </span>
+                      <span style={scope}>{activeMeta ? `SC ${String(activeMeta.scNo).padStart(2, '0')}` : ''}</span>
                     </button>
                     {activeSec?.seqId && (() => {
                       const seqPageable = activeSec.scenes.some((sc) => scenePageable(sc.eventId));
@@ -3959,9 +4097,9 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
                       <button
                         onClick={() => { if (!seqPageable) return; setPeerMenuOpen(false); void readSequence(activeSec.seqId!, activeSec.title); }}
                         className="ff-peer-menu-item" style={itemStyle(seqPageable)}
-                        title={seqPageable ? undefined : 'Write a scene in this beat first, then the peer can read it'}
+                        title={seqPageable ? undefined : 'Write a scene in this sequence first, then the peer can read it'}
                       >
-                        {gl}Read this beat<span style={scope}>{activeSec.title}</span>
+                        {gl}Read this sequence<span style={scope}>{activeSec.title}</span>
                       </button>
                       );
                     })()}
@@ -4144,7 +4282,7 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
                       const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
                       openSceneNamer(sec.seqId!, r.top);
                     }}
-                    title="Add the first scene to this beat"
+                    title="Add the first scene to this sequence"
                     style={{
                       display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer',
                       padding: '4px 10px 4px 14px', margin: '0 6px 2px',
@@ -4262,6 +4400,7 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
                         }}
                       >
                         {sc.title}
+                        {sc.note ? <span style={{ marginLeft: 6, fontSize: 11, opacity: 0.6, fontStyle: 'italic' }}>· {sc.note}</span> : null}
                       </span>
 
                       {/* The peer's note COUNT, and nothing else: a bare
@@ -4326,7 +4465,9 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
                 position is chosen. Extraction never invents structure. */}
             <div style={{ padding: '8px 14px' }}>
               <HoverTip
-                text="Name a scene and say what happens in it, then drop it where it goes in the story. Both fields are optional, and nothing is created until you place it."
+                text={coworkLock.readOnly
+                  ? "While the cowork is on, the file decides the scenes: write the new scene in the file; it joins the screenplay after the next sync."
+                  : "Name a scene and say what happens in it, then drop it where it goes in the story. Both fields are optional, and nothing is created until you place it."}
                 placement="top"
                 accent="#ff8c42"
                 width={240}
@@ -4335,8 +4476,10 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
               <button
                 data-tour="script-new-scene"
                 onClick={(e) => openScenePlacer((e.currentTarget as HTMLElement).getBoundingClientRect().top - 40)}
+                disabled={coworkLock.readOnly}
                 style={{
-                  width: '100%', padding: '5px 9px', borderRadius: 6, cursor: 'pointer',
+                  width: '100%', padding: '5px 9px', borderRadius: 6, cursor: coworkLock.readOnly ? 'default' : 'pointer',
+                  opacity: coworkLock.readOnly ? 0.5 : 1,
                   fontSize: 12, fontWeight: 700, fontFamily: 'system-ui, sans-serif',
                   border: `1px dashed ${theme === 'dark' ? '#3a3a42' : '#d8cfc0'}`,
                   background: 'transparent',
@@ -4367,7 +4510,12 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
         {/* COWORK LOCK: while a .fdx coworks this story the script is read-only
             here (the file is the source of truth); editing can be unlocked,
             with the conflict warning. */}
-        {coworkLock.coworkFile ? <FdxCoworkLockBar lock={coworkLock} theme={theme} /> : null}
+        {coworkLock.coworkFile ? <FdxCoworkLockBar lock={lockForBar} theme={theme} /> : null}
+        {coworkLock.coworkFile && !coworkLock.readOnly && relockNote ? (
+          <div role="alert" style={{ flexShrink: 0, padding: '6px 18px', fontSize: 12.5, fontFamily: 'system-ui, sans-serif', color: theme === 'dark' ? '#f87171' : '#b91c1c' }}>
+            {relockNote}
+          </div>
+        ) : null}
 
         {/* THE screenwriting editor, lifted whole. ff-script-host scopes
             freeform-only overrides: the outline's scene-id badge (::after on
@@ -4862,7 +5010,7 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
                       : <span style={{ width: 3, height: 22, borderRadius: 2, background: c }} />}
                   </span>
                   <span style={{ fontFamily: NOTE_FONT_MONO, fontSize: 9.5, fontWeight: 700, letterSpacing: '0.1em', color: s.faint, flexShrink: 0 }}>{scTxt}</span>
-                  {n.mode === 'sequence' && <span title="From a beat read" style={{ fontSize: 8.5, fontWeight: 700, letterSpacing: '0.08em', color: PEER_BLUE, border: '1px solid rgba(84,191,219,0.35)', borderRadius: 4, padding: '1.5px 4px', flexShrink: 0 }}>BEAT</span>}
+                  {n.mode === 'sequence' && <span title="From a sequence read" style={{ fontSize: 8.5, fontWeight: 700, letterSpacing: '0.08em', color: PEER_BLUE, border: '1px solid rgba(84,191,219,0.35)', borderRadius: 4, padding: '1.5px 4px', flexShrink: 0 }}>SEQUENCE</span>}
                   {n.mode === 'draft' && <span title={`From the draft read${n.votes ? ` · ${n.votes} of 3 readers` : ''}`} style={{ fontSize: 8.5, fontWeight: 700, letterSpacing: '0.08em', color: PEER_BLUE, border: '1px solid rgba(84,191,219,0.35)', borderRadius: 4, padding: '1.5px 4px', flexShrink: 0 }}>DRAFT</span>}
                   <span style={{ flex: 1, minWidth: 0, fontFamily: NOTE_FONT_SERIF, fontSize: 13, lineHeight: 1.4, color: s.voice, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{n.diagnosis}</span>
                   {latestProgressNote(n) && <span title="The peer read your rewrite: this moved, but it is still open." style={{ width: 6, height: 6, borderRadius: 999, border: `1.5px solid ${PEER_BLUE}`, flexShrink: 0 }} />}
@@ -5112,7 +5260,7 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
               </span>
               {pend.fixed && (
                 <span style={{ marginLeft: 'auto', minWidth: 0, fontSize: 10.5, fontWeight: 700, color: tone(sec?.color ?? BEAT_PURPLE), overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                  {sec?.title ?? 'Beat'}
+                  {sec?.title ?? 'Sequence'}
                 </span>
               )}
             </div>

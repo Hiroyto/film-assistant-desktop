@@ -82,7 +82,7 @@ test('the switcher lists the sets, makes one, and removes one only after asking'
   const sets = [{ id: 'main', name: 'Storyline', colors: ['#7e22ce'] }, { id: 'set_acts', name: 'Acts', colors: [] }];
   const { container, rerender } = render(<SetSwitcher sets={sets} current="main" dark={false} onPick={onPick} onNew={onNew} onRemove={onRemove} />);
   fireEvent.click(container.querySelector('[data-set-switcher]')!);
-  expect(screen.getByText('Group scenes by')).toBeTruthy();
+  expect(screen.queryByText('Group scenes by')).toBeNull();
   expect(document.querySelector('[data-set-remove="main"]')).toBeNull();
   fireEvent.click(document.querySelector('[data-set-choice="set_acts"]')!);
   expect(onPick).toHaveBeenCalledWith('set_acts');
@@ -226,7 +226,7 @@ test('the Subplots strip: chips, dashed suggestions, + subplot, and it says it n
   const onOpen = jest.fn(); const onNew = jest.fn();
   const sugg = [{ id: 'sugg:g1', suggestionId: 'g1', name: 'Nell and Tam', color: '#64748b', description: '', scenes: [] }];
   const { container } = render(<SubplotStrip chips={subs} suggestions={sugg} dark={false} onOpen={onOpen} onNew={onNew} openId={null} renderOpen={() => <div />} />);
-  expect(container.textContent).toMatch(/SubplotsThe cover-up2Nell's job1Nell and TamSuggested\+SubplotShown as dots on scenes/);
+  expect(container.textContent).toMatch(/SubplotsThe cover-up2Nell's job1Nell and TamSuggested\+SubplotShown on each scene's left edge/);
   fireEvent.click(container.querySelector('[data-subplot-chip="sugg:g1"]')!);
   expect(onOpen).toHaveBeenCalledWith('sugg:g1');
   fireEvent.click(container.querySelector('[data-subplot-new]')!);
@@ -267,8 +267,12 @@ test('the set switcher names the set, shows what each one is, and renames or rem
   expect(btn.textContent).toContain('Custom labels');
   fireEvent.click(btn);
   // Hovering a set shows what it is, in a tip beside the menu.
-  fireEvent.mouseEnter(document.querySelector('[data-set-row="sequences"]')!);
-  expect(document.querySelector('[data-set-tip]')!.textContent).toBe('Stretches of the story.');
+  fireEvent.mouseEnter(document.querySelector('[data-set-row="set_2"]')!);
+  expect(document.querySelector('[data-set-tip]')!.textContent).toBe('A set you made.');
+  // The sets the app keeps are not in this menu (2026-12-14): each is one
+  // click in the Color by switch beside it, and says what it is there.
+  expect(document.querySelector('[data-set-row="sequences"]')).toBeNull();
+  expect(container.querySelector('[data-color-by-choice="sequences"]')!.getAttribute('title')).toBe('Stretches of the story.');
   // A set that is not the one shown renames from its own row, without being picked.
   fireEvent.click(document.querySelector('[data-set-rename="set_2"]')!);
   const input = document.querySelector('[data-set-rename-input]') as HTMLInputElement;

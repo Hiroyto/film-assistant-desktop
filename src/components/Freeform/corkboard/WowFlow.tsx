@@ -674,7 +674,7 @@ export default function WowFlow({
         {
           id: 'wow-tb-views',
           selector: '[data-tour="toolbar-views"]',
-          content: stepBody('Customize your view.', 'Switch views: the free-form board, the character web, or your beats in story order.'),
+          content: stepBody('Customize your view.', 'Switch views: the free-form board, the character web, or your sequences in story order.'),
         },
         {
           id: 'wow-tb-script',

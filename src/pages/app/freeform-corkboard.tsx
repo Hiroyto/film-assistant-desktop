@@ -27,7 +27,7 @@ import RecentUpdatesTray from '../../components/Freeform/RecentUpdatesTray';
 import { getEntityColor, hexToRgba } from '../../components/Freeform/entityColors';
 import { PEER_BLUE } from '../../components/Freeform/tokens';
 import { FdxCoworkControl, startFdxCowork } from '../../components/widgets/FdxCoworkControl';
-import { notifyFdxJobComplete, remapFdxSyncCard } from '../../lib/fdxSync';
+import { fdxCoworkFileFor, notifyFdxJobComplete, remapFdxSyncCard } from '../../lib/fdxSync';
 import { isDesktop } from '../../lib/ipcClient';
 import { isLocalFirst } from '../../lib/localFirst';
 import { flushPushNow } from '../../data/desktop-lifecycle';
@@ -4938,6 +4938,14 @@ export default function FreeformCorkboard() {
     if (!isPdf && !isNative) {
       setBraindumpPhase('error');
       setBraindumpMsg('Drop a PDF, Final Draft (.fdx), Fade In (.fadein) or Fountain (.fountain) screenplay.');
+      return;
+    }
+    // A coworked story's screenplay IS the cowork file: a second script
+    // imported here would mint its own scenes and pages next to the file's.
+    const coworkFile = fdxCoworkFileFor(storyId);
+    if (coworkFile) {
+      setBraindumpPhase('error');
+      setBraindumpMsg(`This story is coworking with ${coworkFile}, so its screenplay comes from that file. Stop the cowork to import another script.`);
       return;
     }
     setBraindumpOpen(false);

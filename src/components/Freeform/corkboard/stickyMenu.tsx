@@ -8,6 +8,7 @@
 // a card that exists. Dragging it onto a card still works, and now
 // asks first (DropConfirm).
 
+import { HEADER, HEADER_WORDS, HEADER_WORD_MAX } from './headerLabel';
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { plainOf } from './richText';
@@ -139,7 +140,7 @@ export function StickyMenu({ at, dark, line, cards, color, onColor, onTurnInto, 
               <MenuItem dark={dark} testId="turn-scene" label="Scene" icon={<SceneGlyph />} onClick={() => { onTurnInto('scene'); onClose(); }} />
               <MenuItem dark={dark} testId="turn-character" label="Character" icon={<PersonGlyph />} onClick={() => { onTurnInto('character'); onClose(); }} />
               <MenuItem dark={dark} testId="turn-world" label="World card" icon={<GlobeGlyph />} onClick={() => { onTurnInto('world'); onClose(); }} />
-              <MenuItem dark={dark} testId="turn-sequence" label="Beat" icon={<StackGlyph />} onClick={() => { onTurnInto('sequence'); onClose(); }} />
+              <MenuItem dark={dark} testId="turn-sequence" label={HEADER.one} icon={<StackGlyph />} onClick={() => { onTurnInto('sequence'); onClose(); }} />
               {/* The strip is its home now (Ben, 2026-12-02, after Otavio:
                   "Convert sticky into subplot"): the sticky's words become the
                   subplot's, and it opens in the strip to be named. */}
@@ -218,6 +219,117 @@ export function DropConfirm({ at, dark, question, yes, onYes, onNo }: { at: { x:
       <button type="button" data-drop-confirm-no onClick={onNo} style={{ font: 'inherit', fontSize: 12, fontWeight: 600, padding: '3px 10px', borderRadius: 999, cursor: 'pointer', border: `1px solid ${dark ? '#3a3a42' : '#ddd8cc'}`, background: 'transparent', color: 'inherit' }}>Cancel</button>
       <button type="button" data-drop-confirm-yes onClick={onYes} style={{ font: 'inherit', fontSize: 12, fontWeight: 700, padding: '4px 14px', borderRadius: 999, cursor: 'pointer', border: 'none', background: '#ff8c42', color: '#fff' }}>{yes}</button>
     </div>
+  );
+}
+
+
+/**
+ * THE CARD MENU (FIL-743, Luisa: a "Turn into..." menu on cards, like Final
+ * Draft's change element; Ben, 2026-12-14: under the same right click as the
+ * card's color). One menu on a scene or a sequence: its color, what it turns
+ * into, and Delete. Every action here already lived somewhere on the open
+ * card; this puts them one right-click away on the board.
+ */
+export function CardMenu({ at, dark, kind, color, palette, onColor, word, onWord, onTurnInto, loses, onDelete, onClose }: {
+  /** A header's word (Sequence, Act, the writer's own) and the way to change it. */
+  word?: string; onWord?: (word: string) => void;
+  at: { x: number; y: number }; dark: boolean;
+  kind: 'scene' | 'sequence';
+  /** The card's own color and the colors on offer; absent, no color row. */
+  color?: string; palette?: string[]; onColor?: (color: string) => void;
+  /** What it can become; a kind left out is not offered. */
+  onTurnInto?: Partial<Record<'scene' | 'sequence' | 'sticky', () => void>>;
+  /** What the card gives up as a sticky (asked before it turns). */
+  loses?: string[];
+  onDelete?: () => void; onClose: () => void;
+}) {
+  const ref = useRef<HTMLDivElement | null>(null);
+  const [armed, setArmed] = useState<'delete' | 'sticky' | null>(null);
+  useEffect(() => {
+    const down = (e: PointerEvent) => { if (!ref.current?.contains(e.target as Node)) onClose(); };
+    const wheel = (e: WheelEvent) => { if (!ref.current?.contains(e.target as Node)) onClose(); };
+    const key = (e: KeyboardEvent) => { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); onClose(); } };
+    window.addEventListener('pointerdown', down, true);
+    window.addEventListener('keydown', key, true);
+    window.addEventListener('wheel', wheel, { passive: true });
+    return () => { window.removeEventListener('pointerdown', down, true); window.removeEventListener('keydown', key, true); window.removeEventListener('wheel', wheel); };
+  }, [onClose]);
+  useEffect(() => { ref.current?.focus(); }, []);
+  const W = 228;
+  const { left, fit } = useMenuFit(ref, at, W, [armed]);
+  const faint = dark ? '#7a7a84' : '#9a9ea8';
+  const stop = (e: React.SyntheticEvent) => e.stopPropagation();
+  // Its own word, typed: kept as typed until Enter or the menu closes.
+  const custom = !!word && !HEADER_WORDS.includes(word);
+  const [typed, setTyped] = useState(custom ? word! : '');
+  const saveTyped = () => { const t = typed.replace(/\s+/g, ' ').trim(); if (t && t !== word) onWord?.(t); };
+  const turn = (k: 'scene' | 'sequence') => { onTurnInto?.[k]?.(); onClose(); };
+  const here = (k: 'scene' | 'sequence') => (
+    <div data-card-menu-item={`is-${k}`} aria-current="true" style={{ display: 'flex', alignItems: 'center', gap: 9, padding: '7px 9px', fontSize: 12.5, fontWeight: 550, color: faint }}>
+      <span aria-hidden style={{ width: 16, display: 'inline-flex', justifyContent: 'center', opacity: .8 }}>{k === 'scene' ? <SceneGlyph /> : <StackGlyph />}</span>
+      <span style={{ flex: 1 }}>{k === 'scene' ? 'Scene' : (word || HEADER.one)}</span>
+      <span aria-hidden style={{ fontSize: 12 }}>✓</span>
+    </div>
+  );
+  const listOf = (xs: string[]) => (xs.length > 1 ? `${xs.slice(0, -1).join(', ')} and ${xs[xs.length - 1]}` : xs[0] ?? '');
+  return createPortal(
+    <div ref={ref} data-card-menu role="menu" aria-label={kind === 'scene' ? 'Scene' : HEADER.one} tabIndex={-1}
+      onPointerDown={stop} onPointerUp={stop} onClick={stop} onDoubleClick={stop} onContextMenu={(e) => { e.preventDefault(); stop(e); }}
+      style={{ position: 'fixed', left, top: fit.top, width: W, zIndex: 1000, outline: 'none', ...(fit.maxH ? { maxHeight: fit.maxH, overflowY: 'auto', overscrollBehavior: 'contain' } : {}),
+        background: dark ? '#1c1c20' : '#fff', border: `1px solid ${dark ? '#2e2e35' : '#e3e0d6'}`, borderRadius: 10, boxShadow: '0 14px 36px rgba(0,0,0,.22)', padding: 5, fontFamily: 'system-ui, sans-serif' }}>
+      {onColor && palette && palette.length > 0 && (
+        <>
+          {/* A click paints it and the menu stays, so colors can be tried. */}
+          <div role="group" aria-label="Color" data-card-menu-colors style={{ display: 'flex', alignItems: 'center', gap: 4, padding: '6px 9px 7px' }}>
+            {palette.map((c) => {
+              const on = color === c;
+              return <button key={c} type="button" data-card-color={c} aria-label={`Color ${c}`} aria-pressed={on} onClick={() => { if (!on) onColor(c); }}
+                style={{ width: 18, height: 18, borderRadius: 4, padding: 0, cursor: 'pointer', background: c, border: on ? `2px solid ${dark ? '#f2f2f4' : '#1d2230'}` : `1px solid ${dark ? 'rgba(255,255,255,.18)' : 'rgba(29,34,48,.16)'}`, boxSizing: 'border-box' }} />;
+            })}
+            <button type="button" data-card-color="" aria-label="No color" title="No color" aria-pressed={!color} onClick={() => { if (color) onColor(''); }}
+              style={{ width: 18, height: 18, borderRadius: 4, padding: 0, cursor: 'pointer', background: 'transparent', border: `1px dashed ${faint}`, boxSizing: 'border-box' }} />
+          </div>
+          <Sep dark={dark} />
+        </>
+      )}
+      {onWord && (
+        <>
+          {/* WHAT IT IS CALLED (FIL-738; Ben, 2026-12-14): the word over the
+              header's name. A click changes it and the menu stays; the write-in
+              takes any word of the writer's. Only the word: it is the same
+              header underneath. */}
+          <div style={{ fontSize: 10, fontWeight: 700, letterSpacing: '.6px', textTransform: 'uppercase', color: faint, padding: '5px 9px 3px' }}>Call it</div>
+          <div role="radiogroup" aria-label="Call it" data-card-menu-words style={{ display: 'flex', flexWrap: 'wrap', gap: 4, padding: '2px 9px 6px' }}>
+            {HEADER_WORDS.map((w) => {
+              const on = word === w;
+              return <button key={w} type="button" role="radio" aria-checked={on} data-header-word={w} onClick={() => { if (!on) { setTyped(''); onWord(w === HEADER.one ? '' : w); } }}
+                style={{ height: 24, padding: '0 9px', borderRadius: 999, cursor: on ? 'default' : 'pointer', font: 'inherit', fontSize: 12, fontWeight: 600, border: `1px solid ${on ? (dark ? '#e8e8ec' : '#2c2c28') : (dark ? '#3a3a42' : '#ddd8cc')}`, background: on ? (dark ? '#e8e8ec' : '#2c2c28') : 'transparent', color: on ? (dark ? '#1d2230' : '#fffdf7') : (dark ? '#e6e6ea' : '#1d2230') }}>{w}</button>;
+            })}
+          </div>
+          <div style={{ padding: '0 9px 7px' }}>
+            <input data-header-word-input value={typed} maxLength={HEADER_WORD_MAX} placeholder="Or your own word" aria-label="Your own word for it"
+              onChange={(e) => setTyped(e.target.value)} onBlur={saveTyped}
+              onKeyDown={(e) => { e.stopPropagation(); if (e.key === 'Enter') { e.preventDefault(); saveTyped(); onClose(); } if (e.key === 'Escape') onClose(); }}
+              style={{ width: '100%', boxSizing: 'border-box', height: 26, padding: '0 8px', borderRadius: 6, font: 'inherit', fontSize: 12, border: `1px solid ${custom ? (dark ? '#e8e8ec' : '#2c2c28') : (dark ? '#3a3a42' : '#ddd8cc')}`, background: dark ? '#111114' : '#fff', color: dark ? '#e6e6ea' : '#1d2230' }} />
+          </div>
+          <Sep dark={dark} />
+        </>
+      )}
+      {onTurnInto && (
+        <>
+          <div style={{ fontSize: 10, fontWeight: 700, letterSpacing: '.6px', textTransform: 'uppercase', color: faint, padding: '5px 9px 3px' }}>Turn into</div>
+          {kind === 'scene' ? here('scene') : onTurnInto.scene && <MenuItem dark={dark} testId="card-turn-scene" label="Scene" icon={<SceneGlyph />} onClick={() => turn('scene')} />}
+          {kind === 'sequence' ? here('sequence') : onTurnInto.sequence && <MenuItem dark={dark} testId="card-turn-sequence" label={HEADER.one} icon={<StackGlyph />} onClick={() => turn('sequence')} />}
+          {onTurnInto.sticky && <MenuItem dark={dark} testId="card-turn-sticky" icon={<PinGlyph />}
+            label={armed === 'sticky' && loses?.length ? `It loses ${listOf(loses)}. Click again` : 'Sticky'}
+            onClick={() => { if (loses?.length && armed !== 'sticky') { setArmed('sticky'); return; } onTurnInto.sticky!(); onClose(); }} />}
+          {onDelete && <Sep dark={dark} />}
+        </>
+      )}
+      {onDelete && <MenuItem dark={dark} testId="card-delete" danger icon={<BinGlyph />} label={armed === 'delete' ? 'Sure? Click again' : 'Delete'}
+        onClick={() => { if (armed !== 'delete') { setArmed('delete'); return; } onDelete(); onClose(); }} />}
+    </div>,
+    document.body,
   );
 }
 
