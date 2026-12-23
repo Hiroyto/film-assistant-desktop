@@ -49,9 +49,21 @@ export const SHARE_MODES: Array<{ id: ShareMode; label: string; blurb: string }>
   { id: 'live', label: 'Live', blurb: 'Always the current story. Readers see your changes as you make them, unfinished ones too.' },
 ];
 
-export interface ShareLink { token: string; storyId: string; scope: ShareScope; title: string; createdAt: string; mode?: ShareMode }
+export interface ShareLink { token: string; storyId: string; scope: ShareScope; title: string; createdAt: string; mode?: ShareMode;
+  /** Quantos feedbacks o link tem. Ausente num serviço de antes do feedback. */
+  feedback?: number }
 /** O que a página do link recebe. Num link ao vivo, `asOf` é quando a história foi lida. */
-export interface SharedStory { token: string; scope: ShareScope; title: string; createdAt: string; snapshot: SharedSnapshot; mode?: ShareMode; asOf?: string }
+export interface SharedStory { token: string; scope: ShareScope; title: string; createdAt: string; snapshot: SharedSnapshot; mode?: ShareMode; asOf?: string;
+  /** O serviço recebe feedback neste link. Ausente num serviço de antes do feedback. */
+  feedback?: boolean }
+
+// ---- Feedback -----------------------------------------------------------------
+/** O que um feedback comenta, quando não é a história inteira: uma carta do board ou uma cena do roteiro. */
+export type FeedbackKind = 'scene' | 'sequence' | 'character' | 'location' | 'world' | 'card';
+export interface FeedbackTarget { kind: FeedbackKind; id: string; title: string }
+export interface ShareFeedback { id: string; name: string; text: string; createdAt: string; mine: boolean; target?: FeedbackTarget }
+/** O teto do serviço (MAX_FEEDBACK_CHARS). */
+export const FEEDBACK_MAX_CHARS = 4000;
 
 /** As páginas do roteiro, lidas pelo DOM (o app tem um): o caminho de sempre do editor. */
 export function buildSharedScript(graph: ShareGraph, sceneTexts: ShareSceneText[]): SharedScript {
@@ -84,7 +96,8 @@ const bodyOf = (data: any): any => {
   return b ?? {};
 };
 
-async function ownerCall(payload: Record<string, unknown>, token: string): Promise<any> {
+/** Uma chamada com login (rota /share). */
+async function signedCall(payload: Record<string, unknown>, token: string): Promise<any> {
   const result = await safeApiCall('share', payload, token, { noRetry: true });
   if (!result.success) throw new Error(result.originalError?.response?.data?.error || result.error || 'The share service is not available.');
   return bodyOf(result.data);
@@ -96,16 +109,33 @@ export async function createShareLink(
   req: { storyId: string; scope: ShareScope; title: string; snapshot?: SharedSnapshot; mode?: ShareMode },
   token: string,
 ): Promise<ShareLink> {
-  return (await ownerCall({ event: 'create', ...req }, token)) as ShareLink;
+  return (await signedCall({ event: 'create', ...req }, token)) as ShareLink;
 }
 
 export async function listShareLinks(req: { storyId: string }, token: string): Promise<ShareLink[]> {
-  const body = await ownerCall({ event: 'list', ...req }, token);
+  const body = await signedCall({ event: 'list', ...req }, token);
   return Array.isArray(body?.links) ? (body.links as ShareLink[]) : [];
 }
 
 export async function revokeShareLink(req: { token: string }, token: string): Promise<void> {
-  await ownerCall({ event: 'revoke', ...req }, token);
+  await signedCall({ event: 'revoke', ...req }, token);
+}
+
+/** Deixa um feedback num link. Exige login: o serviço assina com o nome da conta. */
+export async function addShareFeedback(req: { token: string; text: string; target?: FeedbackTarget }, token: string): Promise<ShareFeedback> {
+  const body = await signedCall({ event: 'feedback-add', ...req }, token);
+  if (!body?.feedback?.id) throw new Error('Could not send your feedback. Try again in a moment.');
+  return body.feedback as ShareFeedback;
+}
+
+/** Os feedbacks de um link: todos para o dono dele (`owner`), só os próprios para os outros. */
+export async function listShareFeedback(req: { token: string }, token: string): Promise<{ owner: boolean; feedback: ShareFeedback[] }> {
+  const body = await signedCall({ event: 'feedback-list', ...req }, token);
+  return { owner: body?.owner === true, feedback: Array.isArray(body?.feedback) ? (body.feedback as ShareFeedback[]) : [] };
+}
+
+export async function deleteShareFeedback(req: { token: string; id: string }, token: string): Promise<void> {
+  await signedCall({ event: 'feedback-delete', ...req }, token);
 }
 
 export class SharedStoryError extends Error {

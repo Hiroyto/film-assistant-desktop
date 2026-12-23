@@ -1,7 +1,7 @@
 // pages/app/shared-story.tsx — a página de um link compartilhado (/share/:token).
 //
 // Um PREVIEW somente leitura: lê o retrato que o dono gerou (lib/shareLinks) e
-// o mostra. Não há nada editável aqui e nenhuma chamada que escreva: a história
+// o mostra. A história não é editável aqui e nenhuma chamada escreve nela: a
 // original não é sequer alcançada, só a cópia guardada sob o token. Rota
 // pública; se o serviço exigir login (REQUIRE_LOGIN), a página pede o sign-in.
 //
@@ -20,15 +20,26 @@
 // AO VIVO (o serviço lê a história a cada abertura). Para a página os dois
 // chegam no mesmo formato; o ao vivo diz de quando é a leitura, tem um botão de
 // atualizar e se atualiza sozinho quando o leitor volta para a aba.
+//
+// FEEDBACK (2026-12-21): o botão "Feedback" abre um painel ao lado da história
+// (components/Share/SharedFeedback) para escrever ao autor, com login. É a única
+// coisa que a página grava, e fica junto do link, não da história. O botão só
+// existe quando o serviço diz que recebe feedback (`story.feedback`).
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
+import { AnimatePresence } from 'framer-motion';
 import { fetchAuthSession } from 'aws-amplify/auth';
 import { MoonIcon, SunIcon, THEME_STORE_KEY, storedTheme, type ThemeMode } from '../../components/Freeform/corkboard/theme';
 import { SharedBeats, SharedBoardCanvas } from '../../components/Share/SharedBoardCanvas';
 import { SharedSandbox } from '../../components/Share/SharedSandbox';
 import { SharedScriptPages } from '../../components/Share/SharedScriptPages';
-import { SharedStoryError, fetchSharedStory, type SharedStory as SharedStoryData } from '../../lib/shareLinks';
+import { FeedbackIcon, sameTarget } from '../../components/Share/FeedbackList';
+import { FeedbackPanel } from '../../components/Share/SharedFeedback';
+import { useShareFeedback } from '../../components/Share/useShareFeedback';
+import { SharedStoryError, fetchSharedStory, type FeedbackTarget, type SharedStory as SharedStoryData } from '../../lib/shareLinks';
+import { clearReturnPath, rememberReturnPath, returnNote, returnPath } from '../../lib/returnPath';
 import { isDesktop, openExternal } from '../../lib/ipcClient';
+import { useNarrow } from '../../components/Share/useNarrow';
 import FaLogo from '../../assets/images/fa-logo-nav.png';
 import FaLogoBlack from '../../assets/images/lockup_FilmAssistant_black.png';
 
@@ -52,6 +63,18 @@ function palette(dark: boolean) {
     ? { panel: 'rgba(16,16,19,0.92)', ink: '#ededf1', mute: '#8a8a93', hair: '#26262b', accent: '#ff8c42', btn: '#1a1a1e', btnHair: '#2a2a30', btnInk: '#c8c8d0', on: '#d8d8de', onHair: '#d8d8de', onInk: '#16161a' }
     : { panel: 'rgba(255,255,255,0.94)', ink: '#1d2230', mute: '#736b5e', hair: '#ece5d7', accent: '#c2410c', btn: '#ffffff', btnHair: '#e6dfd2', btnInk: '#3d4250', on: '#ebe4d6', onHair: '#b5a98f', onInk: '#1d2230' };
 }
+
+/** As barras de rolagem da história (corkboard/shell .cb-scroll, a mesma do editor
+ *  de roteiro): finas, sem trilho. As regras moram no Shell, que esta página não
+ *  monta; sem elas o link mostrava a barra do sistema, branca no tema escuro. */
+const scrollCss = (dark: boolean): string => {
+  const thumb = dark ? 'rgba(255,255,255,0.14)' : 'rgba(0,0,0,0.18)';
+  return `.cb-scroll{scrollbar-width:thin;scrollbar-color:${thumb} transparent}`
+    + '.cb-scroll::-webkit-scrollbar{width:6px;height:6px}'
+    + '.cb-scroll::-webkit-scrollbar-track,.cb-scroll::-webkit-scrollbar-corner{background:transparent}'
+    + `.cb-scroll::-webkit-scrollbar-thumb{background:${thumb};border-radius:3px}`
+    + `.cb-scroll::-webkit-scrollbar-thumb:hover{background:${dark ? 'rgba(255,255,255,0.26)' : 'rgba(0,0,0,0.3)'}}`;
+};
 
 /** O fundo do Shell do corkboard: a lâmpada e a vinheta no escuro, o creme no claro. */
 const stageWash = (dark: boolean): React.CSSProperties => (dark
@@ -96,6 +119,8 @@ export default function SharedStory(): JSX.Element {
   const [theme, setTheme] = useState<ThemeMode>(() => storedTheme());
   const dark = theme === 'dark';
   const c = palette(dark);
+  // A phone: a shorter header (logo, tabs and theme on a row, the title under).
+  const narrow = useNarrow();
 
   const toggleTheme = (): void => {
     const next: ThemeMode = dark ? 'light' : 'dark';
@@ -103,12 +128,17 @@ export default function SharedStory(): JSX.Element {
     try { localStorage.setItem(THEME_STORE_KEY, next); } catch { /* sem storage: vale só para esta visita */ }
   };
 
+  // Quem saiu para entrar com o Google volta aqui numa página nova: o painel
+  // reabre com o rascunho, o assunto e a aba que ele tinha (lib/returnPath).
+  const [back] = useState(() => (returnPath() === `/share/${token}` ? returnNote() ?? { draft: '', about: null, tab: null } : null));
+  useEffect(() => { clearReturnPath(); }, []);
+
   const load = useCallback(async () => {
     if (!token) { setView({ status: 'error', kind: 'not-found', message: 'This link is not available.' }); return; }
     setView({ status: 'loading' });
     try {
       const story = await fetchSharedStory(token, await sessionToken());
-      setTab(story.snapshot.board ? 'board' : 'script');
+      setTab(!story.snapshot.board || (back?.tab === 'script' && story.snapshot.script) ? 'script' : 'board');
       // O palco pede largura: numa tela estreita a leitura começa pelos Beats.
       setBoardView(window.innerWidth > 720 ? 'master' : 'beats');
       setView({ status: 'ready', story });
@@ -116,7 +146,7 @@ export default function SharedStory(): JSX.Element {
       const err = e instanceof SharedStoryError ? e : new SharedStoryError('failed', 'Could not open this link.');
       setView({ status: 'error', kind: err.kind, message: err.message });
     }
-  }, [token]);
+  }, [token, back]);
   useEffect(() => { void load(); }, [load]);
 
   // AO VIVO: reler a história sem sair de onde o leitor está (a aba, a vista e
@@ -150,6 +180,33 @@ export default function SharedStory(): JSX.Element {
     document.addEventListener('visibilitychange', onVisible);
     return () => document.removeEventListener('visibilitychange', onVisible);
   }, [isLive, refresh]);
+
+  // FEEDBACK. O rascunho e o assunto moram aqui: fechar o painel não os perde.
+  // O assunto acompanha a carta aberta no board enquanto nada foi escrito;
+  // depois da primeira palavra só muda se o leitor escolher.
+  const [feedbackOpen, setFeedbackOpen] = useState(!!back);
+  const [draft, setDraft] = useState(back?.draft ?? '');
+  const [about, setAbout] = useState<FeedbackTarget | null>(back?.about ?? null);
+  // O que já foi deixado, para quem pode ver: marca as cartas e as cenas mesmo com o painel fechado.
+  const feedback = useShareFeedback(token ?? '', view.status === 'ready' && view.story.feedback === true);
+  const [openCard, setOpenCard] = useState<FeedbackTarget | null>(null);
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
+  const openCardRef = useRef<FeedbackTarget | null>(null);
+  const onCard = useCallback((t: FeedbackTarget | null) => {
+    const before = openCardRef.current;
+    openCardRef.current = t;
+    setOpenCard(t);
+    // Nada estava aberto e nada está (o board acabou de montar): o assunto fica.
+    if (!draftRef.current.trim() && (t || before)) setAbout(t);
+  }, []);
+  // Enviado: o próximo é sobre a carta aberta agora, a não ser que o leitor já
+  // tenha escolhido outro assunto enquanto o envio corria.
+  const onSent = useCallback((sentAbout: FeedbackTarget | null) => {
+    setDraft('');
+    setAbout((cur) => (sameTarget(cur, sentAbout) ? openCardRef.current : cur));
+  }, []);
+  const giveFeedback = useCallback((t: FeedbackTarget) => { setAbout(t); setFeedbackOpen(true); }, []);
 
   // Um link privado não é assunto de buscador.
   useEffect(() => {
@@ -187,11 +244,13 @@ export default function SharedStory(): JSX.Element {
     </button>
   );
 
-  const shell = (children: React.ReactNode, header?: React.ReactNode, fill = false): JSX.Element => (
+  /** `head.title` is the story's name and its pills; `head.actions`, the Board/Script tabs. */
+  const shell = (children: React.ReactNode, head?: { title: React.ReactNode; actions?: React.ReactNode }, fill = false): JSX.Element => (
     <div
       data-theme={theme}
       style={{ minHeight: FULL_H, height: fill ? FULL_H : undefined, display: 'flex', flexDirection: 'column', color: c.ink, fontFamily: FONT, ...stageWash(dark) }}
     >
+      <style data-testid="shared-scroll-css">{scrollCss(dark)}</style>
       {/* O cabeçalho (2026-12-05): a faixa ocupa toda a largura — o fundo e a
           linha laranja vão de ponta a ponta — e o conteúdo fica num wrapper
           centralizado de 1400px com 2rem nas laterais: a mesma margem esquerda
@@ -203,7 +262,10 @@ export default function SharedStory(): JSX.Element {
           background: c.panel, borderBottom: `1px solid ${c.hair}`, backdropFilter: 'blur(8px)',
         }}
       >
-        <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap', maxWidth: 1400, margin: '0 auto', padding: '10px 2rem' }}>
+        <div
+          data-testid="shared-header"
+          style={{ display: 'flex', alignItems: 'center', gap: narrow ? 8 : 12, flexWrap: 'wrap', maxWidth: 1400, margin: '0 auto', padding: narrow ? '8px 12px' : '10px 2rem' }}
+        >
           {/* THE LOGO (2026-12-01): the lockup, as a link to the site. One file
               per theme (2026-12-04): on the dark theme the nav logo the home page
               wears, whose wordmark is white; on the light theme the black lockup,
@@ -217,11 +279,25 @@ export default function SharedStory(): JSX.Element {
           >
             {/* Same height as the home page's nav logo (.header-logo = 55px), so
                 the two read at the same size (2026-12-02). */}
-            <img src={dark ? FaLogo : FaLogoBlack} alt="FilmAssistant" style={{ display: 'block', height: 55, width: 'auto' }} />
+            <img src={dark ? FaLogo : FaLogoBlack} alt="FilmAssistant" style={{ display: 'block', height: narrow ? 34 : 55, width: 'auto' }} />
           </a>
-          {header}
-          {header ? null : <span style={{ flex: 1 }} />}
-          {themeToggle}
+          {narrow ? (
+            // On a phone the title takes its own row under the logo, so the
+            // header is two short rows instead of three wrapped ones.
+            <>
+              <span style={{ flex: 1 }} />
+              {head?.actions}
+              {themeToggle}
+              {head ? <div style={{ flexBasis: '100%', minWidth: 0, display: 'flex', alignItems: 'center', gap: 8 }}>{head.title}</div> : null}
+            </>
+          ) : (
+            <>
+              {head?.title}
+              <span style={{ flex: 1 }} />
+              {head?.actions}
+              {themeToggle}
+            </>
+          )}
         </div>
         {/* Accent line at bottom — o header::after laranja da Home. */}
         <div
@@ -282,6 +358,8 @@ export default function SharedStory(): JSX.Element {
     <button key={id} type="button" aria-pressed={boardView === id} onClick={() => setBoardView(id)} title={hint} style={button(boardView === id)}>{label}</button>
   );
   const live = story.mode === 'live';
+  const takesFeedback = story.feedback === true;
+  const fill = (onBoard && !!sandbox) || master || (tab === 'script' && !!script);
   const note = live ? (
     <span style={{ fontSize: 12, color: c.mute, display: 'inline-flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', justifyContent: 'center' }}>
       <span>
@@ -298,13 +376,13 @@ export default function SharedStory(): JSX.Element {
     </span>
   );
 
-  return shell(
+  const reading = (
     <>
       {onBoard && board && sandbox ? (
         // O board do Sandbox ocupa a tela: as vistas dele ficam na linha de cima
         // (dentro do componente), o palco rola abaixo.
         <main data-testid="shared-board" style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', padding: '10px clamp(8px, 2vw, 14px) 12px' }}>
-          <SharedSandbox sandbox={sandbox} dark={dark} memoryKey={memory('sandbox')} note={note} />
+          <SharedSandbox sandbox={sandbox} dark={dark} memoryKey={memory('sandbox')} note={note} marks={feedback.marks} onCard={onCard} onFeedback={takesFeedback ? giveFeedback : undefined} />
         </main>
       ) : onBoard && board ? (
         <main
@@ -329,30 +407,76 @@ export default function SharedStory(): JSX.Element {
         // O roteiro ocupa a tela como no editor: o painel de navegação à esquerda
         // e as folhas rolando ao lado.
         <main style={{ flex: 1, minHeight: 0, display: 'flex' }}>
-          <SharedScriptPages script={script} dark={dark} board={board} footer={note} />
+          <SharedScriptPages script={script} dark={dark} board={board} footer={note} marks={feedback.marks} onFeedback={takesFeedback ? giveFeedback : undefined} />
         </main>
       ) : null}
-    </>,
-    <>
-      <h1 style={{ margin: 0, fontSize: 18, fontWeight: 600, letterSpacing: -0.2, color: c.ink }}>{title}</h1>
-      <span
-        data-testid="shared-readonly"
-        style={{ fontSize: 10.5, fontWeight: 700, letterSpacing: 0.5, textTransform: 'uppercase', padding: '2px 8px', borderRadius: 999, border: `1px solid ${c.hair}`, color: c.mute }}
-      >
-        Read-only preview
-      </span>
-      {live ? (
-        <span
-          data-testid="shared-live"
-          title="This link always shows the current story"
-          style={{ fontSize: 10.5, fontWeight: 700, letterSpacing: 0.5, textTransform: 'uppercase', padding: '2px 8px', borderRadius: 999, border: `1px solid ${c.accent}`, color: c.accent }}
-        >
-          Live
-        </span>
-      ) : null}
-      <span style={{ flex: 1 }} />
-      {both ? <div role="tablist" aria-label="What to read" style={{ display: 'flex', gap: 6 }}>{tabBtn('board', 'Board')}{tabBtn('script', 'Script')}</div> : null}
-    </>,
-    (onBoard && !!sandbox) || master || (tab === 'script' && !!script),
+    </>
+  );
+  const panel = takesFeedback && feedbackOpen ? (
+    <FeedbackPanel
+      key="feedback" store={feedback} dark={dark} narrow={narrow} draft={draft} onDraft={setDraft} about={about} onAbout={setAbout}
+      opened={openCard} onSent={onSent}
+      onSignIn={() => rememberReturnPath(`/share/${story.token}`, { draft, about, tab })}
+      parts={{ board: !!sandbox, script: !!script }} onClose={() => setFeedbackOpen(false)}
+    />
+  ) : null;
+  const beside = !!panel && !narrow;
+
+  return shell(
+    // A história e, ao lado, o painel. Uma vista que rola com a página (Beats de
+    // um link antigo) rola na sua coluna enquanto ele está aberto, senão ele sairia da tela.
+    <div style={{ flex: 1, minHeight: 0, display: 'flex' }}>
+      <div className="cb-scroll" style={{ flex: 1, minWidth: 0, minHeight: 0, display: 'flex', flexDirection: 'column', ...(beside && !fill ? { overflowY: 'auto' } : {}) }}>{reading}</div>
+      <AnimatePresence>{panel}</AnimatePresence>
+    </div>,
+    {
+      title: (
+        <>
+          <h1
+            title={narrow ? title : undefined}
+            style={{
+              margin: 0, fontSize: narrow ? 16 : 18, fontWeight: 600, letterSpacing: -0.2, color: c.ink,
+              ...(narrow ? { minWidth: 0, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' } : {}),
+            }}
+          >
+            {title}
+          </h1>
+          <span
+            data-testid="shared-readonly"
+            style={{ flexShrink: 0, fontSize: 10.5, fontWeight: 700, letterSpacing: 0.5, textTransform: 'uppercase', padding: '2px 8px', borderRadius: 999, border: `1px solid ${c.hair}`, color: c.mute }}
+          >
+            {narrow ? 'Read-only' : 'Read-only preview'}
+          </span>
+          {live ? (
+            <span
+              data-testid="shared-live"
+              title="This link always shows the current story"
+              style={{ flexShrink: 0, fontSize: 10.5, fontWeight: 700, letterSpacing: 0.5, textTransform: 'uppercase', padding: '2px 8px', borderRadius: 999, border: `1px solid ${c.accent}`, color: c.accent }}
+            >
+              Live
+            </span>
+          ) : null}
+        </>
+      ),
+      actions: (
+        <>
+          {both ? <div role="tablist" aria-label="What to read" style={{ display: 'flex', gap: 6 }}>{tabBtn('board', 'Board')}{tabBtn('script', 'Script')}</div> : null}
+          {takesFeedback ? (
+            <button
+              type="button"
+              data-testid="shared-feedback-toggle"
+              aria-expanded={feedbackOpen}
+              aria-label="Feedback"
+              title="Tell the writer what you think"
+              onClick={() => setFeedbackOpen((v) => !v)}
+              style={{ ...button(feedbackOpen), ...(narrow ? { padding: '0 9px' } : {}) }}
+            >
+              {FeedbackIcon}{narrow ? null : 'Feedback'}
+            </button>
+          ) : null}
+        </>
+      ),
+    },
+    fill || beside,
   );
 }

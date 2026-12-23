@@ -8,13 +8,15 @@ jest.mock('../../lib/shareLinks', () => ({
   createShareLink: jest.fn(),
   listShareLinks: jest.fn(),
   revokeShareLink: jest.fn(),
+  listShareFeedback: jest.fn(),
+  deleteShareFeedback: jest.fn(),
 }));
 
 import React from 'react';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { getCardLayouts, listProjectEntities, listSceneTexts } from '../../lib/freeformApi';
 import { isDesktop } from '../../lib/ipcClient';
-import { createShareLink, listShareLinks, revokeShareLink } from '../../lib/shareLinks';
+import { createShareLink, deleteShareFeedback, listShareFeedback, listShareLinks, revokeShareLink } from '../../lib/shareLinks';
 import { ShareStoryDialog } from './ShareStoryDialog';
 
 const AUTH = { userId: 'u1', token: 't' };
@@ -231,5 +233,63 @@ describe('ShareStoryDialog', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Close' }));
     fireEvent.keyDown(window, { key: 'Escape' });
     expect(onClose).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('ShareStoryDialog — o feedback de cada link', () => {
+  const note = (id: string, over: Record<string, unknown> = {}) => ({ id, name: 'Bia', text: `Note ${id}`, createdAt: '2026-12-21T12:00:00.000Z', mine: false, ...over });
+  const rowOf = async (i: number) => (await screen.findAllByTestId('share-link-row'))[i];
+
+  it('cada link abre só o seu, com a contagem; apagar baixa a conta', async () => {
+    (listShareLinks as jest.Mock).mockResolvedValue([link({ token: 'tok_a', feedback: 2 }), link({ token: 'tok_b', feedback: 0 })]);
+    (listShareFeedback as jest.Mock).mockImplementation(async ({ token }: { token: string }) => ({ owner: true, feedback: token === 'tok_a' ? [note('1', { target: { kind: 'scene', id: 'e1', title: 'Empty crate' } }), note('2')] : [] }));
+    open();
+    fireEvent.click(within(await rowOf(0)).getByRole('button', { name: 'Feedback · 2' }));
+    expect(listShareFeedback).toHaveBeenCalledWith({ token: 'tok_a' }, 't');
+    await waitFor(async () => expect(within(await rowOf(0)).getAllByTestId('feedback-item')).toHaveLength(2));
+    expect(await rowOf(0)).toHaveTextContent(/Bia.*Scene: Empty crate.*Note 1/);
+    expect(within(await rowOf(1)).queryByTestId('feedback-item')).toBeNull();
+
+    fireEvent.click(within(await rowOf(0)).getAllByRole('button', { name: 'Delete' })[0]);
+    fireEvent.click(within(await rowOf(0)).getByRole('button', { name: 'Delete for good?' }));
+    expect(await within(await rowOf(0)).findByRole('button', { name: 'Feedback · 1' })).toBeInTheDocument();
+    expect(deleteShareFeedback).toHaveBeenCalledWith({ token: 'tok_a', id: '1' }, 't');
+
+    fireEvent.click(within(await rowOf(1)).getByRole('button', { name: 'Feedback' }));
+    expect(await within(await rowOf(1)).findByText(/No feedback on this link yet/)).toBeInTheDocument();
+  });
+
+  it('a última nota apagada é vista saindo antes do aviso de vazio ficar sozinho; se falhar, ela fica', async () => {
+    (listShareLinks as jest.Mock).mockResolvedValue([link({ token: 'tok_a', feedback: 1 })]);
+    (listShareFeedback as jest.Mock).mockResolvedValue({ owner: true, feedback: [note('1')] });
+    (deleteShareFeedback as jest.Mock).mockRejectedValueOnce(new Error('Try again in a moment.'));
+    open();
+    fireEvent.click(within(await rowOf(0)).getByRole('button', { name: 'Feedback · 1' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Delete' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Delete for good?' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Try again in a moment.');
+    expect(screen.getByTestId('feedback-item')).not.toHaveAttribute('data-leaving');
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Delete' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Delete for good?' }));
+    expect(await screen.findByText(/No feedback on this link yet/)).toBeInTheDocument();
+    expect(screen.getByTestId('feedback-item')).toHaveAttribute('data-leaving');
+    await waitFor(() => expect(screen.queryByTestId('feedback-item')).toBeNull());
+  });
+
+  it('revogar um link com feedback avisa, antes do segundo clique, que ele vai junto', async () => {
+    (listShareLinks as jest.Mock).mockResolvedValue([link({ token: 'tok_a', feedback: 2 })]);
+    open();
+    const row = await rowOf(0);
+    expect(row).not.toHaveTextContent('will be deleted');
+    fireEvent.click(within(row).getByText('Revoke'));
+    expect(row).toHaveTextContent('The feedback left on this link (2) will be deleted with it.');
+    expect(revokeShareLink).not.toHaveBeenCalled();
+  });
+
+  it('serviço de antes do feedback (sem contagem): o botão não aparece', async () => {
+    (listShareLinks as jest.Mock).mockResolvedValue([link({ token: 'tok_old' })]);
+    open();
+    expect(within(await rowOf(0)).queryByRole('button', { name: /feedback/i })).toBeNull();
   });
 });

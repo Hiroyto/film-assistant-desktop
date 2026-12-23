@@ -15,14 +15,28 @@
 // grupos e mundo (stageItemsFrom), as posições guardadas por cima do layout
 // padrão (defaultLayout + beatSpots). O que o visitante move fica só no
 // navegador dele, por link (`memoryKey`), com "Reset cards" para voltar.
-import React, { useCallback, useMemo, useState } from 'react';
+//
+// NO CELULAR (2026-12-15): um dedo ROLA o board, inclusive em cima das
+// cartas (no app a carta segura o toque para ser arrastada; aqui o toque não
+// chega ao board, e um toque parado abre a carta); dois dedos dão zoom. Numa
+// tela estreita a barra das vistas fica sobre a nota, e a carta abre numa
+// folha de baixo (SharedCardSheet), não no zoom de 560px do board.
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ProjectEdges, ProjectEntity, SandboxFragment } from '../../lib/freeformApi';
-import type { SharedSandbox as SharedSandboxData } from '../../lib/shareLinks';
+import type { FeedbackKind, FeedbackTarget, SharedSandbox as SharedSandboxData } from '../../lib/shareLinks';
 import { ThemeCtx } from '../Freeform/corkboard/theme';
-import { ViewSwitcher } from '../Freeform/corkboard/toolbar';
+import { ViewSwitcher, type ViewChoice } from '../Freeform/corkboard/toolbar';
 import { SandboxBoard, cardSize, defaultLayout, itemSize, stageItemsFrom, type Pos, type StageItem } from '../Freeform/corkboard/sandboxBoard';
 import { beatLine, beatSpots } from '../Freeform/corkboard/sandboxBeats';
 import { MAIN_SET, sequencesInOrder } from '../Freeform/corkboard/storylineLabels';
+import { SharedCardSheet } from './SharedCardSheet';
+import { useNarrow } from './useNarrow';
+import { feedbackMarksCss } from './feedbackMotion';
+
+/** Um dedo no palco rola e dá zoom; o board não recebe o toque (ver onTouch*). */
+const TOUCH_CSS = '[data-shared-stage] *{touch-action:manipulation!important}[data-views-row]::-webkit-scrollbar{display:none}';
+/** Até quanto um dedo pode andar e ainda ser um toque (px). */
+const TAP_SLOP = 10;
 
 export type SandboxView = 'board' | 'scenes' | 'characters' | 'world';
 export type ScenesLayout = 'grid' | 'columns' | 'timeline';
@@ -106,6 +120,17 @@ export function sandboxStage(sb: SharedSandboxData, saved: Record<string, Pos>, 
   return { items, positions, lineLinks, beatColor: colorOf };
 }
 
+const FEEDBACK_KIND: Record<string, FeedbackKind> = { event: 'scene', sequence: 'sequence', character: 'character', location: 'location' };
+/** A carta aberta, como assunto de um feedback. Pura. */
+export function feedbackTargetOf(items: StageItem[], id: string | null): FeedbackTarget | null {
+  const it = id ? items.find((i) => i.id === id) : undefined;
+  if (!it) return null;
+  if (it.kind === 'world') return { kind: 'world', id: it.id, title: it.entry.title || 'Untitled' };
+  if (it.kind !== 'card') return null;
+  const title = String(it.entity.working_title || it.entity.working_name || '').trim();
+  return { kind: FEEDBACK_KIND[String(it.entity.type)] ?? 'card', id: it.id, title: title || 'Untitled' };
+}
+
 const svg = (paths: string[]): JSX.Element => (
   <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" xmlns="http://www.w3.org/2000/svg" style={{ display: 'block' }}>
     {paths.map((d, i) => <path key={i} d={d} />)}
@@ -132,13 +157,19 @@ const ICON = {
   ),
 };
 
-export function SharedSandbox({ sandbox, dark, memoryKey, note }: {
+export function SharedSandbox({ sandbox, dark, memoryKey, note, marks, onCard, onFeedback }: {
   sandbox: SharedSandboxData;
   dark: boolean;
   /** Onde fica, no navegador do visitante, o que ele arrumou neste link. */
   memoryKey?: string;
   /** A linha sobre o link (retrato de quando, ao vivo, atualizar), à direita das vistas. */
   note?: React.ReactNode;
+  /** Quantos feedbacks cada carta tem, por id: ela ganha uma marca no canto. */
+  marks?: Map<string, number>;
+  /** A carta que está aberta, ou null: o painel de feedback a oferece como assunto. */
+  onCard?: (target: FeedbackTarget | null) => void;
+  /** Dar feedback sobre uma carta, da folha do celular. Ausente = o link não recebe feedback. */
+  onFeedback?: (target: FeedbackTarget) => void;
 }): JSX.Element {
   const [view, setView] = useState<SandboxView>('board');
   const [scenesLayout, setScenesLayout] = useState<ScenesLayout>('grid');
@@ -179,8 +210,99 @@ export function SharedSandbox({ sandbox, dark, memoryKey, note }: {
   const reset = (): void => { setMine({}); writeStore(memoryKey, {}); };
   const moved = Object.keys(mine).length > 0;
 
+  // Numa tela estreita a carta abre na folha de baixo; numa larga, no zoom do
+  // board. Mudou a largura (o celular girou, a janela encolheu): fecha o outro.
+  const narrow = useNarrow();
+  const [sheetId, setSheetId] = useState<string | null>(null);
+  useEffect(() => { if (narrow) setFocusId(null); else setSheetId(null); }, [narrow]);
+  const open = useCallback((id: string | null) => { if (narrow) setSheetId(id); else setFocusId(id); }, [narrow]);
+  const closeSheet = useCallback(() => setSheetId(null), []);
+  const scrollerRef = useRef<HTMLDivElement>(null);
+
+  // O painel de feedback abre ao lado e estreita o palco. O board centra a carta
+  // só quando ela abre: aqui a rolagem a mantém no meio quando a largura muda.
+  useEffect(() => {
+    const st = scrollerRef.current;
+    if (!st || !focusId || typeof ResizeObserver === 'undefined') return undefined;
+    let was = st.clientWidth;
+    const ro = new ResizeObserver(() => {
+      const now = st.clientWidth;
+      if (now !== was) { st.scrollLeft += (was - now) / 2; was = now; }
+    });
+    ro.observe(st);
+    return () => ro.disconnect();
+  }, [focusId]);
+
+  // Quem está aberta, para o painel de feedback. Só avisa quando muda a carta
+  // (ou o nome dela): uma releitura de um link ao vivo não refaz a escolha do leitor.
+  const target = feedbackTargetOf(stage.items, sheetId ?? focusId);
+  const targetRef = useRef(target);
+  targetRef.current = target;
+  const targetKey = target ? `${target.kind}:${target.id}:${target.title}` : '';
+  useEffect(() => { onCard?.(targetRef.current); }, [onCard, targetKey]);
+  useEffect(() => () => onCard?.(null), [onCard]); // foi para o roteiro: nada aberto
+
+  // O TOQUE. No app a carta segura o dedo para ser arrastada (touch-action
+  // none), então num celular o board não rolava por cima das cartas. Aqui um
+  // toque não chega ao board (parado na captura): o navegador rola e dá zoom
+  // (TOUCH_CSS), e um toque parado, de um dedo só, abre a carta debaixo dele.
+  // O mouse segue como no app: arrasta, e o clique abre.
+  const fingers = useRef(new Set<number>());
+  const tap = useRef<{ id: number; x: number; y: number } | null>(null);
+  const onTouchDown = (e: React.PointerEvent): void => {
+    if (e.pointerType !== 'touch') return;
+    e.stopPropagation();
+    fingers.current.add(e.pointerId);
+    // Um segundo dedo é zoom, não toque.
+    tap.current = fingers.current.size === 1 ? { id: e.pointerId, x: e.clientX, y: e.clientY } : null;
+  };
+  const onTouchUp = (e: React.PointerEvent): void => {
+    if (e.pointerType !== 'touch') return;
+    e.stopPropagation();
+    fingers.current.delete(e.pointerId);
+    const t = tap.current;
+    if (!t || t.id !== e.pointerId) return;
+    tap.current = null;
+    if (Math.hypot(e.clientX - t.x, e.clientY - t.y) > TAP_SLOP) return;
+    const under = (typeof document.elementFromPoint === 'function' ? document.elementFromPoint(e.clientX, e.clientY) : null) as HTMLElement | null;
+    const el = under ?? (e.target as HTMLElement);
+    // Um botão dentro da carta (o elenco a mais) faz o seu próprio clique.
+    if (el.closest('button, a, input, textarea, select, [role="button"]')) return;
+    const itemEl = el.closest('[data-stage-item]');
+    const id = itemEl?.getAttribute('data-stage-item') ?? '';
+    const it = id ? stage.items.find((i) => i.id === id) : undefined;
+    if (it && (it.kind === 'card' || it.kind === 'world')) open(it.id);
+    else if (!itemEl && focusId) setFocusId(null); // o toque no board vazio fecha a carta, como o clique
+  };
+  const onTouchCancel = (e: React.PointerEvent): void => {
+    if (e.pointerType !== 'touch') return;
+    e.stopPropagation();
+    fingers.current.delete(e.pointerId);
+    tap.current = null; // o navegador assumiu: rolou ou deu zoom
+  };
+
   // As vistas, como na barra do Sandbox: Board é a casa; as outras alternam.
-  const pick = (v: SandboxView): void => { setFocusId(null); setView((cur) => (v === 'board' || cur === v ? 'board' : v)); };
+  const pick = (v: SandboxView): void => { setFocusId(null); setSheetId(null); setView((cur) => (v === 'board' || cur === v ? 'board' : v)); };
+
+  // O web dos personagens é mais largo que um celular: ao abrir, a tela vai
+  // para o meio dele (o mais ligado fica no centro), não para a borda esquerda.
+  // Lê o destino de cada carta no estilo (a carta ainda está deslizando até lá).
+  const isCharacter = useMemo(() => new Set(stage.items.filter((i) => i.kind === 'card' && i.entity.type === 'character').map((i) => i.id)), [stage.items]);
+  useEffect(() => {
+    if (!narrow || view !== 'characters') return undefined;
+    const t = window.setTimeout(() => {
+      const st = scrollerRef.current;
+      if (!st) return;
+      const xs: number[] = [];
+      st.querySelectorAll<HTMLElement>('[data-stage-item]').forEach((el) => {
+        if (!isCharacter.has(el.getAttribute('data-stage-item') ?? '')) return;
+        const m = /translate\(\s*(-?[\d.]+)px/.exec(el.style.transform);
+        if (m) xs.push(Number(m[1]), Number(m[1]) + el.offsetWidth);
+      });
+      if (xs.length) st.scrollLeft = Math.max(0, (Math.min(...xs) + Math.max(...xs)) / 2 - st.clientWidth / 2);
+    }, 80);
+    return () => window.clearTimeout(t);
+  }, [narrow, view, isCharacter]);
   const scenesMode = view === 'scenes';
   const charactersMode = view === 'characters';
   const worldMode = view === 'world';
@@ -210,29 +332,56 @@ export function SharedSandbox({ sandbox, dark, memoryKey, note }: {
     </span>
   );
 
+  const views: ViewChoice[] = [
+    { id: 'board', label: 'Board', icon: ICON.board, onClick: () => pick('board'), active: view === 'board', title: 'The board as the writer arranged it. Click a card to open it; Esc closes it.' },
+    { id: 'scenes', label: 'Scenes', icon: ICON.scenes, onClick: () => pick('scenes'), active: scenesMode, extra: layoutPick, title: 'The scenes and beats in story order.' },
+    { id: 'characters', label: 'Characters', icon: ICON.characters, onClick: () => pick('characters'), active: charactersMode, title: 'The characters alone: the most connected in the middle, every tie a labelled line.' },
+    { id: 'world', label: 'World', icon: ICON.world, onClick: () => pick('world'), active: worldMode, title: "The story's world alone, a column per kind." },
+  ];
+  const resetButton = moved ? <button type="button" onClick={reset} title="Put everything back where the writer left it" style={resetBtn}>Reset cards</button> : null;
+
   return (
     <ThemeCtx.Provider value={dark ? 'dark' : 'light'}>
-      <div data-testid="shared-sandbox" style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
-        {/* Barra de views centralizada (2026-12-07): grid de 3 colunas iguais
-            (1fr auto 1fr) — "Reset cards" à esquerda, o ViewSwitcher no centro e a
-            nota à direita. As colunas 1fr iguais deixam os botões Board/Scenes/
-            Characters/World no meio da linha, qualquer que seja a largura da nota. */}
-        <div style={{ display: 'grid', gridTemplateColumns: '1fr auto 1fr', alignItems: 'center', gap: 8, marginBottom: 10 }}>
-          <div style={{ justifySelf: 'start', minWidth: 0 }}>
-            {moved ? <button type="button" onClick={reset} title="Put everything back where the writer left it" style={resetBtn}>Reset cards</button> : null}
+      <div data-testid="shared-sandbox" data-narrow={narrow ? '' : undefined} style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
+        {narrow ? (
+          // NUMA TELA ESTREITA as vistas ocupam a linha (só a ativa com nome; a
+          // linha rola de lado se ainda faltar espaço) e a nota vai embaixo, com
+          // o Reset ao lado: lado a lado, a nota virava uma coluna de 60px.
+          <div data-testid="shared-sandbox-bar" style={{ display: 'flex', flexDirection: 'column', gap: 6, marginBottom: 8 }}>
+            <div data-views-row style={{ overflowX: 'auto', overflowY: 'hidden', scrollbarWidth: 'none' } as React.CSSProperties}>
+              <div style={{ width: 'max-content', margin: '0 auto' }}><ViewSwitcher compact views={views} /></div>
+            </div>
+            {note || resetButton ? (
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8, flexWrap: 'wrap', textAlign: 'center' }}>
+                {note}
+                {resetButton}
+              </div>
+            ) : null}
           </div>
-          <ViewSwitcher views={[
-            { id: 'board', label: 'Board', icon: ICON.board, onClick: () => pick('board'), active: view === 'board', title: 'The board as the writer arranged it. Click a card to open it; Esc closes it.' },
-            { id: 'scenes', label: 'Scenes', icon: ICON.scenes, onClick: () => pick('scenes'), active: scenesMode, extra: layoutPick, title: 'The scenes and beats in story order.' },
-            { id: 'characters', label: 'Characters', icon: ICON.characters, onClick: () => pick('characters'), active: charactersMode, title: 'The characters alone: the most connected in the middle, every tie a labelled line.' },
-            { id: 'world', label: 'World', icon: ICON.world, onClick: () => pick('world'), active: worldMode, title: "The story's world alone, a column per kind." },
-          ]} />
-          <div style={{ justifySelf: 'end', minWidth: 0 }}>{note}</div>
-        </div>
+        ) : (
+          // Barra de views centralizada (2026-12-07): grid de 3 colunas iguais
+          // (1fr auto 1fr) — "Reset cards" à esquerda, o ViewSwitcher no centro e a
+          // nota à direita. As colunas 1fr iguais deixam os botões Board/Scenes/
+          // Characters/World no meio da linha, qualquer que seja a largura da nota.
+          <div data-testid="shared-sandbox-bar" style={{ display: 'grid', gridTemplateColumns: '1fr auto 1fr', alignItems: 'center', gap: 8, marginBottom: 10 }}>
+            <div style={{ justifySelf: 'start', minWidth: 0 }}>{resetButton}</div>
+            <ViewSwitcher views={views} />
+            <div style={{ justifySelf: 'end', minWidth: 0 }}>{note}</div>
+          </div>
+        )}
+        <style>{TOUCH_CSS}</style>
+        {marks?.size ? <style data-testid="feedback-marks">{feedbackMarksCss(marks, dark)}</style> : null}
         <div
           className="cb-scroll"
+          ref={scrollerRef}
           data-testid="shared-sandbox-stage"
-          style={{ flex: 1, minHeight: 420, position: 'relative', overflow: 'auto', border: `1px solid ${hair}`, borderRadius: 10, background: dark ? 'transparent' : 'rgba(255,255,255,.6)' }}
+          data-shared-stage
+          onPointerDownCapture={onTouchDown}
+          onPointerUpCapture={onTouchUp}
+          onPointerCancelCapture={onTouchCancel}
+          // 10px em cima: a marca de feedback sai pelo alto da carta, e uma carta
+          // encostada no topo do board a teria cortada, sem rolagem que a mostrasse.
+          style={{ flex: 1, minHeight: narrow ? 300 : 420, paddingTop: 10, boxSizing: 'border-box', position: 'relative', overflow: 'auto', WebkitOverflowScrolling: 'touch', overscrollBehavior: 'contain', border: `1px solid ${hair}`, borderRadius: 10, background: dark ? 'transparent' : 'rgba(255,255,255,.6)' } as React.CSSProperties}
         >
           {stage.items.length === 0 ? (
             <p style={{ position: 'absolute', top: 24, left: 24, margin: 0, fontSize: 13, color: mute, fontFamily: FONT }}>Nothing on the board yet.</p>
@@ -242,7 +391,7 @@ export function SharedSandbox({ sandbox, dark, memoryKey, note }: {
             positions={stage.positions}
             onMove={onMove}
             focusId={focusId}
-            onFocus={setFocusId}
+            onFocus={open}
             focusLayout={focusLayout}
             onMoveInFocus={onMoveInFocus}
             scenesMode={scenesMode}
@@ -264,6 +413,7 @@ export function SharedSandbox({ sandbox, dark, memoryKey, note }: {
             hideEmptyHint
           />
         </div>
+        {sheetId ? <SharedCardSheet sandbox={sandbox} items={stage.items} id={sheetId} dark={dark} onClose={closeSheet} onOpen={setSheetId} onFeedback={onFeedback && target ? () => onFeedback(target) : undefined} /> : null}
       </div>
     </ThemeCtx.Provider>
   );

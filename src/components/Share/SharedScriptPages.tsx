@@ -17,7 +17,8 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { entityColorForMode, getEntityColor } from '../Freeform/entityColors';
 import { layoutScreenplay, wrapText, type ExportBlock, type LaidLine } from '../../lib/screenplayExport';
-import type { SharedBoard, SharedScript } from '../../lib/shareLinks';
+import type { FeedbackTarget, SharedBoard, SharedScript } from '../../lib/shareLinks';
+import { FeedbackIcon } from './FeedbackList';
 
 const PAGE_W = 816;
 const PAGE_H = 1056;
@@ -110,12 +111,16 @@ function navStartsOpen(): boolean {
   try { return localStorage.getItem(NAV_OPEN_KEY) !== '0'; } catch { return true; }
 }
 
-export function SharedScriptPages({ script, dark, board, footer }: {
+export function SharedScriptPages({ script, dark, board, footer, marks, onFeedback }: {
   script: SharedScript; dark: boolean;
   /** O board do mesmo link, quando veio: dá o número e a sequência das cenas a um link antigo. */
   board?: SharedBoard;
   /** O que vai depois da última folha (a nota de preview). */
   footer?: React.ReactNode;
+  /** Quantos feedbacks cada cena tem, por id: o botão ao lado dela fica cheio, com o número. */
+  marks?: Map<string, number>;
+  /** Dar feedback sobre uma cena: um botão na margem, ao lado da slugline. Ausente = o link não recebe feedback. */
+  onFeedback?: (target: FeedbackTarget) => void;
 }): JSX.Element {
   const blocks = useMemo(() => blocksOf(script), [script]);
   const layout = useMemo(() => layoutScreenplay(blocks, screenText), [blocks]);
@@ -306,7 +311,7 @@ export function SharedScriptPages({ script, dark, board, footer }: {
         >
           {/* A alça, aberto: anda na borda direita do painel. */}
           <button type="button" onClick={toggleNav} title="Hide the outline panel" aria-label="Hide the outline panel" aria-expanded style={{ ...handle, right: -12, borderRadius: 9, boxShadow: dark ? '0 2px 10px rgba(0,0,0,0.22)' : '0 2px 10px rgba(60,40,10,0.10)' }}>‹</button>
-          <div style={{ position: 'absolute', inset: 0, overflowY: 'auto', padding: '10px 0 40px' }}>
+          <div className="cb-scroll" style={{ position: 'absolute', inset: 0, overflowY: 'auto', padding: '10px 0 40px' }}>
             <div style={{ display: 'flex', alignItems: 'baseline', gap: 8, padding: '2px 14px 8px', fontSize: 10.5, fontWeight: 800, letterSpacing: 0.5, textTransform: 'uppercase', color: mute }}>
               <span style={{ flex: 1 }}>Script</span>
               <span style={{ fontWeight: 600, letterSpacing: 0.2, textTransform: 'none' }}>{total} {total === 1 ? 'page' : 'pages'}</span>
@@ -330,7 +335,7 @@ export function SharedScriptPages({ script, dark, board, footer }: {
       ) : null}
 
       <div style={{ flex: 1, minWidth: 0, minHeight: 0, position: 'relative', display: 'flex' }}>
-        <div ref={scrollRef} data-testid="shared-script-scroll" style={{ flex: 1, minWidth: 0, overflowY: 'auto', padding: '22px clamp(12px, 4vw, 26px) 72px' }}>
+        <div ref={scrollRef} className="cb-scroll" data-testid="shared-script-scroll" style={{ flex: 1, minWidth: 0, overflowY: 'auto', padding: '22px clamp(12px, 4vw, 26px) 72px' }}>
           <div ref={hostRef} style={{ width: '100%', maxWidth: PAGE_W, margin: '0 auto' }}>
             {sheets.map((sheet, i) => (
               <div
@@ -367,6 +372,32 @@ export function SharedScriptPages({ script, dark, board, footer }: {
                       style={{ position: 'absolute', left: 0, top: TOP + e.slot * LINE_H, width: 1, height: 1, scrollMarginTop: 56 }}
                     />
                   ))}
+                  {/* O feedback de uma cena, na margem esquerda, que é vazia. A folha
+                      encolhe num celular; o botão não. */}
+                  {onFeedback ? (anchorsBySheet.get(i) ?? []).map((e) => {
+                    const n = marks?.get(e.id) ?? 0;
+                    return (
+                    <button
+                      key={`fb:${e.id}`}
+                      type="button"
+                      data-testid="script-feedback"
+                      data-marked={n || undefined}
+                      aria-label={`Give feedback on ${e.label}${n ? `, ${n} already here` : ''}`}
+                      title={n ? `${n} feedback on this scene` : 'Give feedback on this scene'}
+                      onClick={() => onFeedback({ kind: 'scene', id: e.id, title: e.label })}
+                      style={{
+                        position: 'absolute', top: TOP + e.slot * LINE_H + LINE_H / 2, right: PAGE_W - px(1.5) + 10, minWidth: 28, height: 28, padding: n ? '0 7px' : 0, gap: 4,
+                        transform: `translateY(-50%) scale(${Math.min(1 / scale, 3)})`, transformOrigin: 'right center', display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
+                        borderRadius: 7, cursor: 'pointer', transition: 'background 260ms ease, color 260ms ease, border-color 260ms ease',
+                        ...(n
+                          ? { border: `1px solid ${dark ? '#ff8c42' : '#c2410c'}`, background: dark ? '#ff8c42' : '#c2410c', color: dark ? '#1a0d06' : '#fff', fontFamily: FONT, fontSize: 12, fontWeight: 700 }
+                          : { border: `1px solid ${dark ? '#3a3a42' : '#e6dfd2'}`, background: dark ? '#26262b' : '#fff', color: dark ? '#b9b9c1' : '#736b5e' }),
+                      }}
+                    >
+                      {FeedbackIcon}{n || null}
+                    </button>
+                    );
+                  }) : null}
                 </div>
               </div>
             ))}

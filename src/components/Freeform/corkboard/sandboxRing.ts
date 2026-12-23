@@ -201,7 +201,11 @@ export function webLayout(o: { ids: string[]; ties: Array<{ a: string; b: string
   const n = ring.length;
   // Never wider than the board (Ben, 2026-11-14: Sam ran off its right
   // edge): past the width the ring grows taller instead, and the board scrolls.
-  const rxRoom = Math.max(w / 2 + 40, o.viewW / 2 - w / 2 - 24);
+  // But never narrower than a card and a gap on each side of the middle one
+  // (2026-12-15, a phone): with less, the side cards sat on the middle card at
+  // any height, so the loop below only made the ring taller, sixty times, and
+  // the web came out thousands of pixels deep with one card in sight.
+  const rxRoom = Math.max(w + 24, o.viewW / 2 - w / 2 - 24);
   let rx = Math.min(rxRoom, Math.max(340, (n * (w + 70)) / (2 * Math.PI)));
   let ry = Math.min(rx, Math.max(190, (o.viewH - 96 - h) / 2));
   const spots = () => Array.from({ length: n }, (_, i) => {

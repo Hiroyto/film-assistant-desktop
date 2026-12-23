@@ -45,8 +45,9 @@ roteirista (perguntas do Peer, tensões abertas, citações de evidência, notas
 |---|---|
 | `shares/<token>.json` | dono, id da história, escopo, título, data e o retrato (snapshot) ou `mode: "live"` |
 | `owners/<dono>/<storyId>/<token>.json` | ficha pequena, para listar os links do dono |
+| `feedback/<token>/<leitor>/<id>.json` | um feedback: quem escreveu (id e nome da conta), texto, data e, se houver, a carta ou cena |
 
-Revogar apaga os dois; o link responde 404 na hora, nos dois tipos. O token tem
+Revogar apaga tudo do link, **feedbacks inclusive**; o link responde 404 na hora, nos dois tipos. O token tem
 192 bits aleatórios (`randomBytes(24)`).
 
 ## Rotas
@@ -55,7 +56,7 @@ Um `POST` com `{ "event": ... }`, integração **Lambda proxy**:
 
 | Rota | Authorizer | Eventos |
 |---|---|---|
-| `/share` | Cognito (o mesmo das outras rotas) | `create`, `list`, `revoke` |
+| `/share` | Cognito (o mesmo das outras rotas) | `create`, `list`, `revoke`, `feedback-add`, `feedback-list`, `feedback-delete` |
 | `/shared` | **nenhum** (link público) ou Cognito (ver `REQUIRE_LOGIN`) | `get` |
 
 `create` recebe `{ storyId, scope, title, snapshot }` (snapshot) ou
@@ -65,6 +66,32 @@ servidor descarta do retrato o que estiver fora do escopo. `get` devolve
 `{ token, scope, title, createdAt, snapshot }`, sem o dono e sem o id da
 história; no ao vivo vêm também `mode: "live"` e `asOf` (quando a história foi
 lida).
+
+## Feedback
+
+Quem abre um link pode deixar feedback nele, **com login**. Ler o link continua
+público. Cada link tem os seus: nada passa de um link para outro, nem entre dois
+links da mesma história.
+
+| Evento (rota `/share`) | Pedido | Quem pode |
+|---|---|---|
+| `feedback-add` | `{ token, text, target? }` | qualquer conta com o link |
+| `feedback-list` | `{ token }` → `{ owner, feedback: [...] }` | o dono do link recebe todos; os outros, só os que deixaram |
+| `feedback-delete` | `{ token, id }` | quem escreveu, ou o dono do link |
+
+- `target` é `{ kind, id, title }` (`kind`: scene, sequence, character, location,
+  world, card). Sem ele o feedback é sobre a história inteira.
+- O nome sai das claims do login (`preferred_username`, `name`, `given_name` ou o
+  começo do email), nunca do pedido. O id da conta e o email não saem na resposta.
+- O texto tem até 4000 caracteres. Tetos: `MAX_FEEDBACK_PER_READER` (50 por pessoa
+  num link) e `MAX_FEEDBACK_PER_LINK` (500).
+- `list` traz em cada link `feedback`, a contagem. `get` traz `feedback: true`: é o
+  que faz a página mostrar o botão, então a página e o app podem ser publicados
+  antes ou depois da função.
+
+**Para ligar numa função que já está no ar: publicar só o `index.mjs` novo.** Não
+há rota, permissão nem variável de ambiente nova (a policy do passo 3 já cobre o
+bucket inteiro).
 
 ## Deploy pelo console
 
@@ -98,6 +125,8 @@ a Lambda.
    | `LIVE_BOARD_WIDTH` | opcional, default `1400`: largura usada no auto-layout dos cards nunca movidos |
    | `MAX_BYTES` | opcional, default `4000000` |
    | `MAX_LINKS_PER_STORY` | opcional, default `20` |
+   | `MAX_FEEDBACK_PER_LINK` | opcional, default `500` |
+   | `MAX_FEEDBACK_PER_READER` | opcional, default `50` |
 
    Atenção ao alias em `FREEFORM_FUNCTION`: o freeform decide se lê dev ou prod
    pelo alias com que é chamado. Com o alias errado, um ambiente lê os dados do

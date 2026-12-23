@@ -66,6 +66,8 @@ import FreeformDemo from './pages/app/freeform-demo';
 import FreeformCorkboard from './pages/app/freeform-corkboard';
 import FreeformScript from './pages/app/freeform-script';
 import SharedStory from './pages/app/shared-story';
+import { returnPath } from './lib/returnPath';
+import { isAccountLinkedRetryError } from './features/auth/model/googleOAuth';
 import BoardRoute from './pages/app/board-route';
 import HomePage from './components/HomePage';
 import { AIModelProvider } from './components/AIModelContext';
@@ -276,7 +278,8 @@ const LoginRoute = ({ children }: { children: React.ReactNode }) => {
 
   useEffect(() => {
     if (authStatus === 'authenticated') {
-      navigate('/dashboard');
+      // A sign-in that started on a shared link goes back to it.
+      navigate(returnPath() ?? '/dashboard');
     }
   }, [authStatus, navigate]);
 
@@ -303,8 +306,16 @@ const LandingRoute = ({ children }: { children: React.ReactNode }) => {
 
   useEffect(() => {
     if (authStatus === 'authenticated' && !isPreview) {
-      navigate('/dashboard');
+      // Google brings a sign-in back here, to the site's root: one that started
+      // on a shared link goes back to it.
+      navigate(returnPath() ?? '/dashboard');
     }
+    // Refused or cancelled at Google, it comes back here with an error: the
+    // reader goes back to the link they were on, not to this page. The one that
+    // is tried again on its own (the account was just linked) is left alone.
+    const query = new URLSearchParams(window.location.search);
+    const back = authStatus === 'unauthenticated' && query.has('error') && !isAccountLinkedRetryError(query.get('error_description') ?? '') ? returnPath() : null;
+    if (back) navigate(back, { replace: true });
   }, [authStatus, navigate, isPreview]);
 
   return authStatus !== 'authenticated' || isPreview ? <>{children}</> : null;

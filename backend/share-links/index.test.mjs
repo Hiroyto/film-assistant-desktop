@@ -1,7 +1,7 @@
 // node --test backend/share-links/
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { callerOf, createHandler } from './index.mjs';
+import { callerOf, createHandler, nameOf } from './index.mjs';
 
 function memoryStore() {
   const map = new Map();
@@ -371,4 +371,179 @@ test('criar ao vivo: se o freeform não responde, o link não é criado (502); o
   assert.equal(parse(await createLive(capped.handler)).status, 409);
   assert.equal((await open(capped.handler, token)).status, 401);
   assert.equal(parse(await capped.handler(post({ event: 'get', token }, as('bia')))).status, 200);
+});
+
+// --- Feedback (2026-12-21) -------------------------------------------------
+const asClaims = (claims) => ({ authorizer: { claims } });
+const reader = (user, claims = {}) => asClaims({ 'cognito:username': user, email: `${user}@example.com`, ...claims });
+/** Um serviço com relógio que anda: cada feedback tem a sua hora. */
+function feedbackSetup(env = {}) {
+  const store = memoryStore();
+  let links = 0;
+  let notes = 0;
+  let clock = Date.parse('2026-12-21T12:00:00.000Z');
+  const handler = createHandler({
+    store, env, log: { error() {} },
+    now: () => new Date(clock += 1000),
+    newToken: () => `tok_${String(++links).padStart(4, '0')}_abcdefghijklmnop`,
+    newFeedbackSuffix: () => `note${String(++notes).padStart(4, '0')}`,
+  });
+  const call = async (body, ctx) => parse(await handler(post(body, ctx)));
+  return {
+    store, handler, call,
+    link: async (user = 'ana', over = {}) => parse(await create(handler, over, user)).body.token,
+    add: (token, user, text, over = {}, claims = {}) => call({ event: 'feedback-add', token, text, ...over }, reader(user, claims)),
+    list: (token, user) => call({ event: 'feedback-list', token }, reader(user)),
+    del: (token, user, id) => call({ event: 'feedback-delete', token, id }, reader(user)),
+  };
+}
+
+test('feedback exige login: sem quem chama, nada é lido, gravado nem apagado', async () => {
+  const { store, call, link } = feedbackSetup();
+  const token = await link();
+  const before = store.map.size;
+  for (const event of ['feedback-add', 'feedback-list', 'feedback-delete']) {
+    assert.equal((await call({ event, token, text: 'oi', id: '1766318400000-note0001' })).status, 401);
+  }
+  assert.equal(store.map.size, before);
+});
+
+test('o autor do link lê todos os feedbacks; cada leitor lê só os seus', async () => {
+  const { link, add, list } = feedbackSetup();
+  const token = await link();
+  assert.equal((await add(token, 'bia', 'Amei o começo.')).status, 200);
+  assert.equal((await add(token, 'caio', 'O fim está corrido.')).status, 200);
+  // Um login que começa igual a outro não enxerga o do outro.
+  assert.equal((await add(token, 'bia2', 'Oi.')).status, 200);
+
+  const ana = await list(token, 'ana');
+  assert.equal(ana.body.owner, true);
+  assert.deepEqual(ana.body.feedback.map((f) => [f.name, f.text, f.mine]), [['bia2', 'Oi.', false], ['caio', 'O fim está corrido.', false], ['bia', 'Amei o começo.', false]]);
+  const bia = await list(token, 'bia');
+  assert.equal(bia.body.owner, false);
+  assert.deepEqual(bia.body.feedback.map((f) => [f.text, f.mine]), [['Amei o começo.', true]]);
+  assert.deepEqual((await list(token, 'davi')).body, { owner: false, feedback: [] });
+});
+
+test('cada link tem os seus: dois links da mesma história não se misturam', async () => {
+  const { link, add, list } = feedbackSetup();
+  const one = await link();
+  const two = await link();
+  await add(one, 'bia', 'No primeiro.');
+  await add(two, 'bia', 'No segundo.');
+  assert.deepEqual((await list(one, 'ana')).body.feedback.map((f) => f.text), ['No primeiro.']);
+  assert.deepEqual((await list(two, 'ana')).body.feedback.map((f) => f.text), ['No segundo.']);
+  // Ser dono de um link não abre o de outra pessoa.
+  const hers = await link('bia', { storyId: 'story_b' });
+  await add(hers, 'caio', 'Para a Bia.');
+  assert.deepEqual((await list(hers, 'ana')).body, { owner: false, feedback: [] });
+});
+
+test('o nome sai do login, nunca do pedido; o email inteiro e o id da conta não saem', async () => {
+  const { link, add, list } = feedbackSetup();
+  const token = await link();
+  await add(token, 'bia', 'a', { name: 'Ana, a autora', authorId: 'ana' }, { preferred_username: 'Bia S.' });
+  await add(token, 'caio', 'b', {}, { name: 'Caio Melo' });
+  await add(token, 'davi', 'c', {}, { preferred_username: 'davi@example.com' });
+  await add(token, 'eva', 'd');
+  const got = await list(token, 'ana');
+  assert.deepEqual(got.body.feedback.map((f) => f.name), ['eva', 'davi', 'Caio Melo', 'Bia S.']);
+  assert.equal(JSON.stringify(got.body).includes('@example.com'), false);
+  assert.equal(JSON.stringify(got.body).includes('authorId'), false);
+  assert.equal(nameOf({ requestContext: asClaims({}) }), 'Reader');
+});
+
+test('feedback sobre uma carta: o alvo é conferido e guardado com o título', async () => {
+  const { link, add, list } = feedbackSetup();
+  const token = await link();
+  const made = await add(token, 'bia', 'Qual é a pista?', { target: { kind: 'scene', id: 'e1', title: 'Empty\ncrate', extra: 'x' } });
+  assert.deepEqual(made.body.feedback, {
+    id: `${Date.parse('2026-12-21T12:00:02.000Z')}-note0001`, name: 'bia', text: 'Qual é a pista?', createdAt: '2026-12-21T12:00:02.000Z', mine: true, target: { kind: 'scene', id: 'e1', title: 'Empty crate' },
+  });
+  assert.deepEqual((await list(token, 'ana')).body.feedback[0].target, { kind: 'scene', id: 'e1', title: 'Empty crate' });
+  for (const target of [{ kind: 'planet', id: 'e1' }, { kind: 'scene' }, 'e1', ['e1']]) {
+    assert.equal((await add(token, 'bia', 'x', { target })).status, 400);
+  }
+});
+
+test('texto: vazio e longo demais são recusados; quebra de linha fica, caractere de controle sai', async () => {
+  const { link, add } = feedbackSetup();
+  const token = await link();
+  for (const text of ['', '   \n ', null, 7, { a: 1 }]) assert.equal((await add(token, 'bia', text)).status, 400);
+  assert.equal((await add(token, 'bia', 'x'.repeat(4001))).status, 400);
+  assert.equal((await add(token, 'bia', 'x'.repeat(4000))).status, 200);
+  assert.equal((await add(token, 'bia', ' um\r\ndois\u0000\u0007 ')).body.feedback.text, 'um\ndois');
+});
+
+test('tetos: por pessoa e por link', async () => {
+  const { link, add } = feedbackSetup({ MAX_FEEDBACK_PER_READER: '2', MAX_FEEDBACK_PER_LINK: '3' });
+  const token = await link();
+  assert.equal((await add(token, 'bia', '1')).status, 200);
+  assert.equal((await add(token, 'bia', '2')).status, 200);
+  assert.equal((await add(token, 'bia', '3')).status, 409);
+  assert.equal((await add(token, 'caio', '1')).status, 200);
+  assert.equal((await add(token, 'davi', '1')).status, 409);
+});
+
+test('apagar: quem escreveu apaga o seu, o dono do link apaga qualquer um, mais ninguém', async () => {
+  const { link, add, list, del } = feedbackSetup();
+  const token = await link();
+  const other = await link('caio', { storyId: 'story_c' });
+  const a = (await add(token, 'bia', 'a')).body.feedback.id;
+  const b = (await add(token, 'bia', 'b')).body.feedback.id;
+  assert.equal((await del(token, 'caio', a)).status, 404); // o de outra pessoa parece não existir
+  assert.equal((await del(other, 'caio', a)).status, 404); // nem pelo link de que Caio é dono
+  for (const id of ['', '../x', `${a}.json`, 'bia']) assert.equal((await del(token, 'ana', id)).status, 404);
+  assert.equal((await list(token, 'ana')).body.feedback.length, 2);
+  assert.deepEqual((await del(token, 'bia', a)).body, { deleted: true, id: a });
+  assert.equal((await del(token, 'ana', b)).status, 200);
+  assert.deepEqual((await list(token, 'ana')).body.feedback, []);
+});
+
+test('a lista de links traz quantos feedbacks cada um tem; get avisa que o serviço os recebe', async () => {
+  const { link, add, call } = feedbackSetup();
+  const one = await link();
+  const two = await link();
+  await add(one, 'bia', 'a');
+  await add(one, 'caio', 'b');
+  const listed = await call({ event: 'list', storyId: 'story_1' }, reader('ana'));
+  assert.deepEqual(Object.fromEntries(listed.body.links.map((l) => [l.token, l.feedback])), { [one]: 2, [two]: 0 });
+  const got = await call({ event: 'get', token: one });
+  assert.equal(got.body.feedback, true);
+  assert.equal(JSON.stringify(got.body).includes('caio'), false); // o link público não mostra feedback de ninguém
+});
+
+test('revogar leva os feedbacks do link, e só os dele; num link revogado não se deixa nem se lê nada', async () => {
+  const { store, link, add, list, call } = feedbackSetup();
+  const gone = await link();
+  const kept = await link();
+  await add(gone, 'bia', 'a');
+  await add(gone, 'caio', 'b');
+  await add(kept, 'bia', 'c');
+  assert.equal((await call({ event: 'revoke', token: gone }, reader('ana'))).status, 200);
+  assert.deepEqual([...store.map.keys()].filter((k) => k.includes(gone)), []);
+  assert.equal((await list(kept, 'ana')).body.feedback.length, 1);
+  assert.equal((await add(gone, 'bia', 'tarde')).status, 404);
+  assert.equal((await list(gone, 'ana')).status, 404);
+  assert.equal((await add('../shares/x', 'bia', 'a')).status, 404);
+});
+
+test('o link revogado enquanto o feedback era gravado: o feedback não fica para trás', async () => {
+  const { store, link, add } = feedbackSetup();
+  const token = await link();
+  const put = store.put;
+  store.put = async (key, text) => { await put(key, text); if (key.startsWith('feedback/')) store.map.delete(`shares/${token}.json`); };
+  assert.equal((await add(token, 'bia', 'a')).status, 404);
+  assert.deepEqual([...store.map.keys()].filter((k) => k.startsWith('feedback/')), []);
+});
+
+test('revogar: uma falha ao apagar um feedback não deixa os outros para trás', async () => {
+  const { store, link, add, call } = feedbackSetup();
+  const token = await link();
+  for (let i = 0; i < 30; i += 1) await add(token, 'bia', `n${i}`);
+  const del = store.del;
+  let first = true;
+  store.del = async (key) => { if (first && key.startsWith('feedback/')) { first = false; throw new Error('SlowDown'); } await del(key); };
+  assert.equal((await call({ event: 'revoke', token }, reader('ana'))).status, 200);
+  assert.equal([...store.map.keys()].filter((k) => k.startsWith('feedback/')).length, 1);
 });

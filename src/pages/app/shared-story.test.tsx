@@ -6,14 +6,16 @@ jest.mock('../../lib/ipcClient', () => ({ isDesktop: jest.fn(() => false), openE
 jest.mock('../../lib/shareLinks', () => ({
   ...jest.requireActual('../../lib/shareLinks'),
   fetchSharedStory: jest.fn(),
+  listShareFeedback: jest.fn(),
 }));
 
 import React from 'react';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { fetchAuthSession } from 'aws-amplify/auth';
-import { SharedStoryError, fetchSharedStory } from '../../lib/shareLinks';
+import { SharedStoryError, fetchSharedStory, listShareFeedback } from '../../lib/shareLinks';
 import { isDesktop, openExternal } from '../../lib/ipcClient';
+import { rememberReturnPath } from '../../lib/returnPath';
 import SharedStory from './shared-story';
 
 const BOARD = {
@@ -368,5 +370,106 @@ describe('a logo no cabeçalho (01/dez/2026)', () => {
     show();
     await screen.findByRole('alert');
     expect(screen.getByTestId('shared-logo')).toHaveAttribute('href', 'https://filmassistant.io');
+  });
+});
+
+describe('SharedStory — barras de rolagem', () => {
+  it('as da história: o board e os dois rolos do roteiro usam a classe, e a página traz as regras dela no tema', async () => {
+    const sandbox = { entities: [{ id: 'e1', type: 'event', state: 'parked', working_title: 'Empty crate' }], edges: {}, fragments: [], world: [], positions: {} };
+    (fetchSharedStory as jest.Mock).mockResolvedValue(story({ board: { ...BOARD, sandbox }, script: SCRIPT }));
+    Object.defineProperty(window, 'innerWidth', { value: 1280, configurable: true, writable: true }); // com o painel de cenas aberto
+    show();
+    expect(await screen.findByTestId('shared-sandbox-stage')).toHaveClass('cb-scroll');
+    expect(screen.getByTestId('shared-scroll-css')).toHaveTextContent('scrollbar-color:rgba(0,0,0,0.18) transparent');
+    fireEvent.click(screen.getByTestId('shared-theme-toggle'));
+    expect(screen.getByTestId('shared-scroll-css')).toHaveTextContent('scrollbar-color:rgba(255,255,255,0.14) transparent');
+    fireEvent.click(screen.getByRole('tab', { name: 'Script' }));
+    expect(screen.getByTestId('shared-script-scroll')).toHaveClass('cb-scroll');
+    // eslint-disable-next-line testing-library/no-node-access -- o rolo do painel não tem papel próprio
+    expect(screen.getByTestId('script-nav').querySelector('.cb-scroll')).not.toBeNull();
+  });
+});
+
+describe('SharedStory — feedback', () => {
+  const withFeedback = (snapshot: Record<string, unknown>) => ({ ...story(snapshot), feedback: true });
+  beforeEach(() => {
+    (fetchAuthSession as jest.Mock).mockResolvedValue({ tokens: { idToken: { toString: () => 'jwt', payload: { preferred_username: 'Bia' } } } });
+    (listShareFeedback as jest.Mock).mockResolvedValue({ owner: false, feedback: [] });
+  });
+
+  it('o botão só existe quando o serviço recebe feedback', async () => {
+    show();
+    await screen.findByRole('heading', { name: 'My Story' });
+    expect(screen.queryByTestId('shared-feedback-toggle')).toBeNull();
+    fireEvent.click(screen.getByRole('tab', { name: 'Script' }));
+    expect(screen.queryByTestId('script-feedback')).toBeNull();
+  });
+
+  it('abre e fecha o painel; fechar não perde o que foi escrito', async () => {
+    (fetchSharedStory as jest.Mock).mockResolvedValue(withFeedback({ board: BOARD, script: SCRIPT }));
+    show();
+    fireEvent.click(await screen.findByTestId('shared-feedback-toggle'));
+    fireEvent.change(await screen.findByRole('textbox', { name: 'Your feedback' }), { target: { value: 'So far so good' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Close feedback' }));
+    await waitFor(() => expect(screen.queryByTestId('feedback-panel')).toBeNull()); // depois de sair deslizando
+    fireEvent.click(screen.getByTestId('shared-feedback-toggle'));
+    expect(await screen.findByRole('textbox', { name: 'Your feedback' })).toHaveValue('So far so good');
+  });
+
+  it('de volta do login do Google, o painel já está aberto, e a volta vale uma vez só', async () => {
+    (fetchSharedStory as jest.Mock).mockResolvedValue(withFeedback({ board: BOARD }));
+    rememberReturnPath('/share/tok');
+    const { unmount } = show();
+    expect(await screen.findByTestId('feedback-panel')).toBeInTheDocument();
+    unmount();
+    show();
+    await screen.findByRole('heading', { name: 'My Story' });
+    expect(screen.queryByTestId('feedback-panel')).toBeNull();
+  });
+
+  it('com o painel fechado, a carta e a cena com feedback já aparecem marcadas; sem login, nada', async () => {
+    const sandbox = { entities: [{ id: 'e1', type: 'event', state: 'parked', working_title: 'Empty crate' }], edges: {}, fragments: [], world: [], positions: {} };
+    (fetchSharedStory as jest.Mock).mockResolvedValue(withFeedback({ board: { ...BOARD, sandbox }, script: SCRIPT }));
+    const f = (id: string) => ({ id, name: 'Bia', text: 'x', createdAt: '2026-12-21T12:00:00.000Z', mine: true, target: { kind: 'scene', id: 'e1', title: 'Empty crate' } });
+    (listShareFeedback as jest.Mock).mockResolvedValue({ owner: false, feedback: [f('1'), f('2')] });
+    const { unmount } = show();
+    expect(await screen.findByTestId('feedback-marks')).toHaveTextContent('[data-stage-item="e1"]::after{content:"2"');
+    expect(screen.queryByTestId('feedback-panel')).toBeNull();
+    fireEvent.click(screen.getByRole('tab', { name: 'Script' }));
+    expect(screen.getByRole('button', { name: 'Give feedback on Empty crate, 2 already here' })).toHaveTextContent('2');
+    unmount();
+
+    (fetchAuthSession as jest.Mock).mockResolvedValue({});
+    (listShareFeedback as jest.Mock).mockClear();
+    show();
+    fireEvent.click(await screen.findByRole('tab', { name: 'Script' }));
+    expect(screen.getByRole('button', { name: 'Give feedback on Empty crate' })).toBeInTheDocument();
+    expect(listShareFeedback).not.toHaveBeenCalled();
+  });
+
+  it('a volta do Google traz o rascunho, o assunto e a aba do roteiro', async () => {
+    (fetchSharedStory as jest.Mock).mockResolvedValue(withFeedback({ board: BOARD, script: SCRIPT }));
+    rememberReturnPath('/share/tok', { draft: 'Half a thought', about: { kind: 'scene', id: 'e1', title: 'Empty crate' }, tab: 'script' });
+    show();
+    expect(await screen.findByRole('textbox', { name: 'Your feedback' })).toHaveValue('Half a thought');
+    expect(screen.getByRole('button', { name: 'Scene: Empty crate' })).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByTestId('shared-script')).toBeInTheDocument();
+  });
+
+  it('de volta ao Sandbox sem rascunho, o assunto não se perde quando o board monta', async () => {
+    const sandbox = { entities: [{ id: 'e1', type: 'event', state: 'parked', working_title: 'Empty crate' }], edges: {}, fragments: [], world: [], positions: {} };
+    (fetchSharedStory as jest.Mock).mockResolvedValue(withFeedback({ board: { ...BOARD, sandbox } }));
+    rememberReturnPath('/share/tok', { draft: '', about: { kind: 'scene', id: 'e1', title: 'Empty crate' }, tab: 'board' });
+    show();
+    expect(await screen.findByTestId('shared-sandbox')).toBeInTheDocument();
+    expect(await screen.findByRole('button', { name: 'Scene: Empty crate' })).toHaveAttribute('aria-pressed', 'true');
+  });
+
+  it('o botão ao lado da cena, no roteiro, abre o painel já com ela como assunto', async () => {
+    (fetchSharedStory as jest.Mock).mockResolvedValue(withFeedback({ board: BOARD, script: SCRIPT }));
+    show();
+    fireEvent.click(await screen.findByRole('tab', { name: 'Script' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Give feedback on Empty crate' }));
+    expect(await screen.findByRole('button', { name: 'Scene: Empty crate' })).toHaveAttribute('aria-pressed', 'true');
   });
 });

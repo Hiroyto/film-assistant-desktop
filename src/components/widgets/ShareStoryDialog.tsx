@@ -3,14 +3,61 @@
 // e board, ou só o roteiro); o app monta um retrato do que está salvo agora e a
 // Lambda `backend/share-links` o guarda sob um token. Quem abre o link lê a
 // cópia: não edita nada e não toca a história original (lib/shareLinks).
-import React, { useCallback, useEffect, useState } from 'react';
+//
+// Cada link mostra também o FEEDBACK que os leitores deixaram nele (2026-12-21):
+// "Feedback · 3" abre a lista ali mesmo, embaixo do link.
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { getCardLayouts, listProjectEntities, listSceneTexts } from '../../lib/freeformApi';
 import { isDesktop } from '../../lib/ipcClient';
 import {
-  SHARE_MODES, SHARE_SCOPES, buildShareSnapshot, createShareLink, isEmptySnapshot, listShareLinks, revokeShareLink, scopeLabel, shareUrl,
+  SHARE_MODES, SHARE_SCOPES, buildShareSnapshot, createShareLink, deleteShareFeedback, isEmptySnapshot, listShareFeedback, listShareLinks, revokeShareLink, scopeLabel, shareUrl,
+  type ShareFeedback,
   type ShareMode,
   type ShareLink, type ShareScope,
 } from '../../lib/shareLinks';
+import { FeedbackList } from '../Share/FeedbackList';
+
+/** O feedback de um link, aberto na linha dele: lê ao abrir, apaga aqui. */
+function LinkFeedback({ token, authToken, dark, mute, onCount }: {
+  token: string; authToken: string; dark: boolean; mute: string; onCount: (token: string, n: number) => void;
+}): JSX.Element {
+  const [items, setItems] = useState<ShareFeedback[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  // O app renova o token do login de tempos em tempos; isso não é motivo para reler.
+  const authRef = useRef(authToken);
+  authRef.current = authToken;
+  useEffect(() => {
+    let alive = true;
+    listShareFeedback({ token }, authRef.current)
+      .then((r) => { if (alive) { setItems(r.feedback); onCount(token, r.feedback.length); } })
+      .catch((e: Error) => { if (alive) setError(e.message || 'Could not load the feedback.'); });
+    return () => { alive = false; };
+  }, [token, onCount]);
+  const remove = async (id: string): Promise<void> => {
+    setError(null);
+    try {
+      await deleteShareFeedback({ token, id }, authRef.current);
+      const left = (items ?? []).filter((f) => f.id !== id);
+      setItems(left);
+      onCount(token, left.length);
+    } catch (e) {
+      setError((e as Error).message || 'Could not delete the feedback.');
+    }
+  };
+  return (
+    <div data-testid="share-link-feedback" style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 8 }}>
+      {error ? <span role="alert" style={{ fontSize: 12, color: dark ? '#f87171' : '#b91c1c' }}>{error}</span> : null}
+      {items === null
+        ? (error ? null : <span style={{ fontSize: 12, color: mute }}>Loading…</span>)
+        : (
+          <FeedbackList
+            items={items} dark={dark} names onDelete={remove}
+            empty={<span style={{ fontSize: 12, lineHeight: 1.45, color: mute }}>No feedback on this link yet. Readers leave it on the link’s page, signed in.</span>}
+          />
+        )}
+    </div>
+  );
+}
 
 interface Props {
   storyId: string;
@@ -73,6 +120,10 @@ export function ShareStoryDialog({ storyId, title, auth, dark = true, onClose }:
   const [fresh, setFresh] = useState<string | null>(null); // token do link recém-criado
   const [copied, setCopied] = useState<string | null>(null);
   const [arming, setArming] = useState<string | null>(null); // token à espera do 2º clique em "Revoke"
+  const [reading, setReading] = useState<string | null>(null); // token do link com o feedback aberto
+  const setCount = useCallback((token: string, n: number) => {
+    setLinks((cur) => cur && cur.map((l) => (l.token === token && l.feedback !== n ? { ...l, feedback: n } : l)));
+  }, []);
 
   useEffect(() => {
     let alive = true;
@@ -298,6 +349,11 @@ export function ShareStoryDialog({ storyId, title, auth, dark = true, onClose }:
                       {busy === l.token ? 'Revoking…' : arming === l.token ? 'Revoke for everyone?' : 'Revoke'}
                     </button>
                   </div>
+                  {arming === l.token && l.feedback ? (
+                    <span role="status" style={{ fontSize: 12, color: danger }}>
+                      The feedback left on this link ({l.feedback}) will be deleted with it.
+                    </span>
+                  ) : null}
                   <input
                     readOnly
                     aria-label="Share link"
@@ -308,6 +364,18 @@ export function ShareStoryDialog({ storyId, title, auth, dark = true, onClose }:
                       border: `1px solid ${hair}`, background: dark ? 'rgba(255,255,255,0.04)' : 'rgba(0,0,0,0.03)', color: ink,
                     }}
                   />
+                  {/* Sem a contagem o serviço é de antes do feedback: nada a mostrar. */}
+                  {l.feedback !== undefined ? (
+                    <button
+                      type="button"
+                      aria-expanded={reading === l.token}
+                      onClick={() => setReading((cur) => (cur === l.token ? null : l.token))}
+                      style={{ ...btn, justifySelf: 'start', ...(l.feedback ? { color: accent, borderColor: accent } : {}) }}
+                    >
+                      {l.feedback ? `Feedback · ${l.feedback}` : 'Feedback'}
+                    </button>
+                  ) : null}
+                  {reading === l.token ? <LinkFeedback token={l.token} authToken={auth.token} dark={dark} mute={mute} onCount={setCount} /> : null}
                 </li>
               ))}
             </ul>

@@ -120,6 +120,18 @@ describe('webLayout', () => {
     expect(Math.min(...cards.map((r) => r.y))).toBeGreaterThanOrEqual(0);
   });
 
+  it('a phone-narrow view: the ring stays a ring, no thousands of pixels deep', () => {
+    // 2026-12-15: a 357px view left the side cards on the middle one, and the
+    // ring only grew taller (rows at 49, 2851, 5653).
+    const ids = ['hub', 'ann', 'bo', 'cy', 'di'];
+    const ties = ids.slice(1).map((id) => ({ a: 'hub', b: id }));
+    const pos = webLayout({ ids, ties, weight: weigh(ids, ties), viewW: 357, viewH: 560, w: W, h: H });
+    const cards = [...pos.values()].map(cardOf);
+    expect(touching(cards)).toBe(0);
+    const ys = cards.map((r) => r.y);
+    expect(Math.max(...ys) - Math.min(...ys)).toBeLessThan(4 * (H + 24));
+  });
+
   it('labels on lines that meet at one card do not cover each other', () => {
     const ids = ['hub', 'a', 'b', 'c', 'd', 'e', 'f'];
     const lw = 130;
