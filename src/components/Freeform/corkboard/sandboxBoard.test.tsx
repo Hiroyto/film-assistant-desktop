@@ -1344,26 +1344,35 @@ test('an open dump lights the scenes it made, not only the cards holding its sti
   expect(lit('s3')).toBe(false);
 });
 
-test('beats: a beat dragged in the Scenes grid takes its new place on the line', () => {
+// FIL-738 (2026-12-14): in the grid a header is a bar the full width with
+// its scenes in rows under it, and it moves with them, as a column does.
+test('the Scenes grid: a header is a full-width bar over its scenes, and drags as a block', () => {
   const ents = [
-    { id: 'B1', type: 'sequence', working_title: 'Beat one', working_name: '', state: 'parked', summary: '', beat_color: '#7e22ce', beat_count: 2 },
-    ...['a', 'b'].map((id) => ({ id, type: 'event', working_title: `Scene ${id}`, working_name: '', state: 'parked', summary: '' })),
+    { id: 'B1', type: 'sequence', working_title: 'One', working_name: '', state: 'parked', summary: '', beat_color: '#5b21b6', beat_count: 2 },
+    { id: 'B2', type: 'sequence', working_title: 'Two', working_name: '', state: 'parked', summary: '', beat_color: '#5b21b6', beat_count: 1 },
+    ...['a', 'b', 'c'].map((id) => ({ id, type: 'event', working_title: `Scene ${id}`, working_name: '', state: 'parked', summary: '' })),
   ] as unknown as ProjectEntity[];
-  const line = [{ from: 'B1', to: 'a' }, { from: 'a', to: 'b' }];
+  const line = [{ from: 'B1', to: 'a' }, { from: 'a', to: 'b' }, { from: 'b', to: 'B2' }, { from: 'B2', to: 'c' }];
   const items = stageItemsFrom({ entities: ents, fragments: [], badges: [], precedes: line });
-  const onPlaceBeat = jest.fn();
-  const { container } = render(<SandboxBoard items={items} positions={{}} onMove={() => {}} scenesMode precedes={[{ from: 'a', to: 'b' }]} lineLinks={line} onPlaceBeat={onPlaceBeat} onReorderScene={() => {}} />);
-  const beat = container.querySelector('[data-stage-item="B1"]')!;
-  // Grid: B1, a, b in a row. The middle slot puts it between a and b.
-  fireEvent.pointerDown(beat, { button: 0, clientX: 40, clientY: 50, pointerId: 1 });
-  fireEvent.pointerMove(beat, { clientX: 40 + 324 + 10, clientY: 50, pointerId: 1 });
-  fireEvent.pointerUp(beat, { clientX: 40 + 324 + 10, clientY: 50, pointerId: 1 });
-  expect(onPlaceBeat).toHaveBeenLastCalledWith('B1', { before: 'b' });
-  // The last slot puts it after the last scene.
-  fireEvent.pointerDown(beat, { button: 0, clientX: 40, clientY: 50, pointerId: 1 });
-  fireEvent.pointerMove(beat, { clientX: 40 + 2 * 324 + 10, clientY: 50, pointerId: 1 });
-  fireEvent.pointerUp(beat, { clientX: 40 + 2 * 324 + 10, clientY: 50, pointerId: 1 });
-  expect(onPlaceBeat).toHaveBeenLastCalledWith('B1', { after: 'b' });
+  const onMoveInLine = jest.fn();
+  const { container } = render(<SandboxBoard items={items} positions={{}} onMove={() => {}} scenesMode scenesLayout="grid" precedes={[{ from: 'a', to: 'b' }, { from: 'b', to: 'c' }]} lineLinks={line} onMoveInLine={onMoveInLine} onReorderScene={() => {}} />);
+  const xy = (id: string) => { const m = /translate\((-?[\d.]+)px, (-?[\d.]+)px\)/.exec((container.querySelector(`[data-stage-item="${id}"]`) as HTMLElement).style.transform)!; return { x: Number(m[1]), y: Number(m[2]) }; };
+  // Each header above its scenes; the second sequence on a new line.
+  expect(xy('a').y).toBeGreaterThan(xy('B1').y);
+  expect(xy('b').y).toBe(xy('a').y);
+  expect(xy('b').x).toBeGreaterThan(xy('a').x);
+  expect(xy('B2').y).toBeGreaterThan(xy('a').y);
+  expect(xy('c').y).toBeGreaterThan(xy('B2').y);
+  expect(xy('c').x).toBe(xy('a').x);
+  expect(container.querySelector('[data-stage-item="B1"] [data-beat-tab]')!.getAttribute('data-points')).toBe('flat');
+  // No arrow runs into or out of a header: only a to b.
+  expect(Array.from(container.querySelectorAll('[data-grid-arrow]')).map((g) => g.getAttribute('data-grid-arrow'))).toEqual(['t:a:b']);
+  // Drag B2's bar above B1's: the whole sequence goes first.
+  const bar = container.querySelector('[data-stage-item="B2"]')!;
+  fireEvent.pointerDown(bar, { button: 0, clientX: 60, clientY: 400, pointerId: 1 });
+  fireEvent.pointerMove(bar, { clientX: 60, clientY: 400 - xy('B2').y - 40, pointerId: 1 });
+  fireEvent.pointerUp(bar, { clientX: 60, clientY: 400 - xy('B2').y - 40, pointerId: 1 });
+  expect(onMoveInLine).toHaveBeenCalledWith('B2', 0, ['B1', 'a', 'b', 'B2', 'c'], ['B2', 'c']);
 });
 
 test('the thread: hovering shows a + that asks for a scene between the two cards', () => {

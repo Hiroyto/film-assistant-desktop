@@ -45,6 +45,7 @@ import { connectDiff } from './sandboxConnect';
 import { beatPlaceAt, sceneLine } from './sandboxBeats';
 import { TL, timelineIndexAt, timelineLayout } from './sandboxTimeline';
 import { columnSlots, columnsBlockIndexAt, columnsLayout, columnsSceneIndexAt, moveBlock, stretchOf } from './sandboxColumns';
+import { rowsBlockIndexAt, rowsLayout, rowsSceneIndexAt, rowsSlots } from './sandboxRows';
 import { PEER_CSS, PEER_STICKY_W, PeerMini, PeerQuestionSticky, peerHomes, peerStickyHeight, peerStickySize } from './sandboxPeer';
 
 export type Pos = { x: number; y: number };
@@ -700,7 +701,7 @@ function IndexCard({ entity, attached, dark, orderNo, frameColor, dotColor, dim,
   /** The timeline draws a card at its slot's size. */
   forceSize?: { w: number; h: number };
   /** Which way a beat tab points: the way the line leaves it. */
-  point?: 'left' | 'right' | 'down';
+  point?: 'left' | 'right' | 'down' | 'flat';
   /** The open strip item's colour, for its tag on a lit scene (the stripe is the beat's now). */
   tagColor?: string;
   /** A scene's corner grip: the size it was let go at. */
@@ -779,7 +780,11 @@ function IndexCard({ entity, attached, dark, orderNo, frameColor, dotColor, dim,
     // should come out of the pointy side), so a tab whose next card is to its
     // left points left.
     const NV = 12;
-    const pts = point === 'left'
+    // FLAT: the grid's header bar (FIL-738), a plain band with no point, so
+    // nothing suggests the story runs through it.
+    const pts = point === 'flat'
+      ? `0.75,0.75 ${w - 0.75},0.75 ${w - 0.75},${h - 0.75} 0.75,${h - 0.75}`
+      : point === 'left'
       ? `${N},0.75 ${w - 0.75},0.75 ${w - 0.75},${h - 0.75} ${N},${h - 0.75} 0.75,${h / 2}`
       : point === 'down'
         ? `0.75,0.75 ${w - 0.75},0.75 ${w - 0.75},${h - NV} ${w / 2},${h - 0.75} 0.75,${h - NV}`
@@ -791,7 +796,7 @@ function IndexCard({ entity, attached, dark, orderNo, frameColor, dotColor, dim,
         <svg aria-hidden width={w} height={h} style={{ position: 'absolute', inset: 0, display: 'block' }}>
           <polygon points={pts} fill={`color-mix(in srgb, ${ink} ${dark ? 26 : 14}%, ${dark ? '#1e1e22' : '#fffdf7'})`} stroke={ink} strokeWidth={1.5} strokeLinejoin="round" />
         </svg>
-        <div style={{ position: 'relative', height: '100%', boxSizing: 'border-box', padding: point === 'left' ? `0 14px 0 ${N + 10}px` : point === 'down' ? `0 14px ${NV}px 14px` : `0 ${N + 10}px 0 14px`, display: 'flex', flexDirection: 'column', justifyContent: 'center', gap: 3 }}>
+        <div style={{ position: 'relative', height: '100%', boxSizing: 'border-box', padding: point === 'flat' ? '0 14px' : point === 'left' ? `0 14px 0 ${N + 10}px` : point === 'down' ? `0 14px ${NV}px 14px` : `0 ${N + 10}px 0 14px`, display: 'flex', flexDirection: 'column', justifyContent: 'center', gap: 3 }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, fontSize: 9.5, fontWeight: 700, letterSpacing: '.6px', textTransform: 'uppercase', color: ink }}>
             <span data-beat-kicker>{done ? `${headerKicker(entity as any)} \u00b7 done` : headerKicker(entity as any)}</span>
             {beatCount > 0 && <span data-beat-count style={{ letterSpacing: 0, textTransform: 'none', fontVariantNumeric: 'tabular-nums' }}>{beatCount} {beatCount === 1 ? 'scene' : 'scenes'}</span>}
@@ -2170,20 +2175,27 @@ export function SandboxBoard({
   // THE STACKED OUTLINE (Ben, 2026-11-07): a column per beat, its scenes
   // stacked under its tab. A tab dragged takes its whole column with it.
   const columns = scenesMode && scenesLayout === 'columns';
-  const laid = timeline || columns;
+  // THE GRID WITH HEADERS (FIL-738; Ben, 2026-12-14): once the story has a
+  // sequence, the grid lays each one out as a block: its header a bar the
+  // full width, its scenes in rows under it (sandboxRows.ts). With no
+  // header at all it is the plain grid it always was.
+  const rows = scenesMode && scenesLayout === 'grid' && !!lineLinks && sceneOrder.some((id) => items.some((i) => i.id === id && i.kind === 'card' && i.entity.type === 'sequence'));
+  const rowsGeo = useMemo(() => ({ cols: gridCols, x0: gridX0, w: SCENE_W, h: SCENE_H, gx: GX, gy: GY }), [gridCols, gridX0]);
+  const laid = timeline || columns || rows;
   const isBeatItem = useCallback((id: string) => items.some((i) => i.id === id && i.kind === 'card' && i.entity.type === 'sequence'), [items]);
-  const carryOf = useCallback((id: string) => (columns && isBeatItem(id) ? [id, ...stretchOf(sceneOrder, isBeatItem, id)] : [id]), [columns, isBeatItem, sceneOrder]);
+  const carryOf = useCallback((id: string) => ((columns || rows) && isBeatItem(id) ? [id, ...stretchOf(sceneOrder, isBeatItem, id)] : [id]), [columns, rows, isBeatItem, sceneOrder]);
   carryRef.current = carryOf;
   const tlLayout = useMemo(() => {
     if (!laid) return null;
     let order = sceneOrder;
     if (drag?.inGrid && gridTarget != null) order = moveBlock(sceneOrder, carryOf(drag.id), gridTarget);
-    return columns ? columnsLayout(order, isBeatItem) : timelineLayout(order, isBeatItem);
-  }, [laid, columns, sceneOrder, drag, gridTarget, isBeatItem, carryOf]);
-  tlSlotRef.current = laid ? (id: string) => { const r = (columns ? columnsLayout : timelineLayout)(sceneOrder, isBeatItem).get(id); return r ? { x: r.x, y: r.y } : null; } : null;
+    return rows ? rowsLayout(order, isBeatItem, rowsGeo) : columns ? columnsLayout(order, isBeatItem) : timelineLayout(order, isBeatItem);
+  }, [laid, columns, rows, rowsGeo, sceneOrder, drag, gridTarget, isBeatItem, carryOf]);
+  tlSlotRef.current = laid ? (id: string) => { const r = (rows ? rowsLayout(sceneOrder, isBeatItem, rowsGeo) : (columns ? columnsLayout : timelineLayout)(sceneOrder, isBeatItem)).get(id); return r ? { x: r.x, y: r.y } : null; } : null;
   tlIndexAtRef.current = laid ? (id: string, pos: Pos) => {
     const block = carryOf(id);
     const rest = sceneOrder.filter((x) => !block.includes(x));
+    if (rows) return isBeatItem(id) ? rowsBlockIndexAt(rest, isBeatItem, pos.y, rowsGeo) : rowsSceneIndexAt(rest, isBeatItem, pos, rowsGeo);
     if (columns) return isBeatItem(id) ? columnsBlockIndexAt(rest, isBeatItem, pos.x) : columnsSceneIndexAt(rest, isBeatItem, pos);
     const r = timelineLayout(sceneOrder, isBeatItem).get(id);
     return timelineIndexAt(rest, isBeatItem, pos.x, r ? Math.min(r.w, TL.sceneW) : TL.sceneW);
@@ -2191,12 +2203,13 @@ export function SandboxBoard({
   // Each column's Add a scene slot, or on the timeline an empty beat's.
   const addSlots = useMemo(() => {
     if (!laid || !tlLayout) return [] as { key: string; after: string; rect: Rect; empty: boolean; beat: string | null }[];
+    if (rows) return rowsSlots(sceneOrder, isBeatItem, rowsGeo).map((x) => ({ ...x, key: `slot:${x.beat}` }));
     if (columns) return columnSlots(sceneOrder, isBeatItem).map((x) => ({ ...x, key: `slot:${x.beat ?? 'lead'}` }));
     return sceneOrder.filter((id) => isBeatItem(id) && !stretchOf(sceneOrder, isBeatItem, id).length).map((id) => {
       const tr = tlLayout.get(id)!;
       return { key: `slot:${id}`, after: id, beat: id, empty: true, rect: { x: tr.x, y: TL.trackY, w: tr.w, h: TL.sceneH } };
     });
-  }, [laid, columns, tlLayout, sceneOrder, isBeatItem]);
+  }, [laid, columns, rows, rowsGeo, tlLayout, sceneOrder, isBeatItem]);
   // THE CHARACTERS VIEW's layout (the master's web): ties among the board's
   // characters, each character's weight (two per tie, one per scene they
   // are in), the heaviest in the middle and the rest in a ring by weight.
@@ -3313,7 +3326,9 @@ export function SandboxBoard({
             stops on a dot and a hook from a dot curls into the next row's first
             card. Beat colour
             inside a beat, the thread's blue between. */}
-        {!focused && scenesMode && !laid && !drag && lines.filter((l) => l.ra && l.rb && l.key !== (cardHover ? `t:${cardHover}:${sceneOrder[(gridIndex.get(cardHover) ?? -2) + 1]}` : '')).map((l) => {
+        {/* With headers as bars (rows), the arrows run scene to scene only:
+            none into or out of a header, so none across to the next sequence. */}
+        {!focused && scenesMode && (!laid || rows) && !drag && lines.filter((l) => !rows || !((l.from && isBeatItem(l.from)) || (l.to && isBeatItem(l.to)))).filter((l) => l.ra && l.rb && l.key !== (cardHover ? `t:${cardHover}:${sceneOrder[(gridIndex.get(cardHover) ?? -2) + 1]}` : '')).map((l) => {
           const a = l.ra!, b = l.rb!;
           // Every grid cell is a scene tall (a beat's own size is its board tab).
           const ay = a.y + SCENE_H / 2, by = b.y + SCENE_H / 2;
@@ -3396,7 +3411,7 @@ export function SandboxBoard({
         // empty one) or after its scenes; it has no + of its own.
         if (tr && isBeatItem(cardHover)) return null;
         const sl = tr ? { x: tr.x, y: tr.y } : gridSlot(gi);
-        const sw = tr ? tr.w : SCENE_W, sh = tr ? tr.h : SCENE_H, sg = tr ? TL.gap : GX;
+        const sw = tr ? tr.w : SCENE_W, sh = tr ? tr.h : SCENE_H, sg = tr && !rows ? TL.gap : GX;
         const next = sceneOrder[gi + 1] ?? null;
         const bp = positions[cardHover];
         const color = dark ? 'rgba(118,168,249,.9)' : 'rgba(59,130,246,.85)';
@@ -3618,7 +3633,7 @@ export function SandboxBoard({
               );
             })()}
             {it.kind === 'card' && <IndexCard entity={it.entity} attached={it.attached} dark={dark} orderNo={scenesMode && runIndex.has(it.id) ? runIndex.get(it.id)! + 1 : templateNo.get(it.id)} frameColor={colorIn(it.entity, paintSetId)} dotColor={colorIn(it.entity, colorSetId)} dim={dimOf(it.entity)} stripe={it.entity.type === 'event' ? (String((it.entity as any).beat_color ?? '') || undefined) : undefined} stripeTag={stripPick?.tags?.get(it.id)} tagColor={stripPick?.color} dots={sceneDots?.get(it.id)} place={scenePlace?.get(it.id)} colorSet={labelSet} onColor={onSetColor && (it.entity.type === 'event' || it.entity.type === 'sequence') ? (c) => onSetColor(it.id, c) : undefined} cast={it.entity.type === 'event' ? castByScene.get(it.id) : undefined} onMenu={!focused && (it.entity.type === 'event' || it.entity.type === 'sequence') && (onSetColor || onDemoteCard || onDeleteCard) ? (at) => { setStickyMenu(null); setCardMenu({ id: it.id, at }); } : undefined} unfolded={(showStickies || !!openStickies?.has(it.id)) && unfolded.some((u) => u.parent === it.id)}
-              point={columns ? 'down' : scenesMode ? 'right' : beatPoint.get(it.id)} plainSize={scenesMode && it.entity.type !== 'character'} forceSize={tlLayout?.get(it.id) ?? (charactersMode && it.entity.type === 'character' ? { w: CHAR_W, h: sizedCard(it.entity).h } : undefined)} onResize={onStickyResize && (it.entity.type === 'event' || it.entity.type === 'character') && !scenesMode && !focused && !charactersMode && !worldMode ? (size) => onStickyResize(it.id, size) : undefined} />}
+              point={rows ? 'flat' : columns ? 'down' : scenesMode ? 'right' : beatPoint.get(it.id)} plainSize={scenesMode && it.entity.type !== 'character'} forceSize={tlLayout?.get(it.id) ?? (charactersMode && it.entity.type === 'character' ? { w: CHAR_W, h: sizedCard(it.entity).h } : undefined)} onResize={onStickyResize && (it.entity.type === 'event' || it.entity.type === 'character') && !scenesMode && !focused && !charactersMode && !worldMode ? (size) => onStickyResize(it.id, size) : undefined} />}
             {it.kind === 'card' && (it.entity.type === 'event' || (onPlaceBeat && it.entity.type === 'sequence' && !(it.entity as any).beat_done)) && onReorderScene && !focused && !scenesMode && !charactersMode && !worldMode && (() => {
               // The dot only shows near the card's right edge, in the card's
               // own frame color (Ben, 2026-11-05: it stood out and competed
