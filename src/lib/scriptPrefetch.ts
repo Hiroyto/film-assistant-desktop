@@ -17,6 +17,11 @@ export type ScriptPrefetchBundle = {
   entities: ListProjectEntitiesResponse;
   bds: { projectId: string; braindumps: any[] };
   stexts: { projectId: string; sceneTexts: Array<{ eventId: string; html: string; updatedAt: string; stale?: boolean }> };
+  /** When the reads started (ms). The page dates its regions' base from this,
+   *  not from when it mounted: a cowork write between the warm-up and the
+   *  click then counts as AFTER the base (lib/scriptCoworkSave), so saving that
+   *  region turns into a conflict instead of replacing Final Draft's text. */
+  readAt: number;
 };
 
 const TTL_MS = 15_000;
@@ -25,16 +30,17 @@ let slot: { storyId: string; at: number; promise: Promise<ScriptPrefetchBundle> 
 
 export function prefetchScriptData(storyId: string, token: string): void {
   if (slot && slot.storyId === storyId && Date.now() - slot.at < TTL_MS) return; // already warm
+  const readAt = Date.now();
   const promise = (async () => {
     const [entities, bds, stexts] = await Promise.all([
       listProjectEntities({ projectId: storyId }, token),
       listBraindumps({ projectId: storyId }, token).catch(() => ({ projectId: storyId, braindumps: [] })),
       listSceneTexts({ projectId: storyId }, token).catch(() => ({ projectId: storyId, sceneTexts: [] })),
     ]);
-    return { entities, bds, stexts };
+    return { entities, bds, stexts, readAt };
   })();
   promise.catch(() => { slot = null; }); // a failed warm-up never blocks the page's own fetch
-  slot = { storyId, at: Date.now(), promise };
+  slot = { storyId, at: readAt, promise };
 }
 
 /** One-shot take: the fresh in-flight bundle for this story, or null. */

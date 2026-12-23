@@ -1,10 +1,22 @@
 /* eslint-disable import/first -- jest.mock precisa vir antes dos imports */
 // fdxClient: é nele que um .fountain do shell (texto cru) vira cenas, nas três
 // portas — abrir, reconectar e o push de cada save. Um .fdx passa intacto.
+// Fase 1 do "Send to Final Draft": os embrulhos do envio/sonda/cópias/
+// restauração/mostrar na pasta, o payload do resultado hidratado como um push,
+// e a recusa/null/[]/false fora do desktop.
 jest.mock('./ipcClient', () => ({ isDesktop: jest.fn() }));
 
 import { isDesktop } from './ipcClient';
-import { onFdxChanged, openFdx, watchFdx } from './fdxClient';
+import {
+  listFdxBackups,
+  onFdxChanged,
+  openFdx,
+  probeFdx,
+  restoreFdxBackup,
+  revealFdxFile,
+  sendFdx,
+  watchFdx,
+} from './fdxClient';
 
 const SOURCE = 'INT. KITCHEN - NIGHT\n\nMARA pours two coffees.\n\nJOÃO\nYou are up early.\n';
 const fountain = (over: Partial<FdxPayload> = {}): FdxPayload => ({
@@ -65,5 +77,54 @@ describe('fdxClient', () => {
     window.electronAPI = { openFdx: async () => fdx } as never;
     expect(await openFdx()).toBeNull();
     expect(onFdxChanged(() => {})()).toBeUndefined();
+  });
+});
+
+describe('fdxClient: envio ao Final Draft (fase 1)', () => {
+  const req: FdxSendRequest = { path: 'C:/scripts/p.fdx', baseSha256: 'a'.repeat(64), scenes: [] };
+  const restoreReq: FdxRestoreRequest = { path: 'C:/scripts/p.fdx', backupPath: 'C:/u/cowork/x/before.fdx', expectSha256: 'b'.repeat(64) };
+  const entry: FdxBackupEntry = { kind: 'before', at: '2026-12-17T10:41:00.000Z', sha256: 'c'.repeat(64), size: 10, path: 'C:/u/cowork/x/before.fdx' };
+  const probe: FdxProbeResult = { exists: true, openElsewhere: false, detectable: true, readOnly: false };
+
+  it('passa ao shell; o payload que volta é hidratado como um push (um .fountain vira cenas)', async () => {
+    const api = {
+      sendFdx: jest.fn(async () => ({ ok: true, scenes: [], payload: fountain({ origin: 'self' }) })),
+      restoreFdxBackup: jest.fn(async () => ({ ok: true, scenes: [], payload: fountain() })),
+      probeFdx: jest.fn(async () => probe),
+      listFdxBackups: jest.fn(async () => [entry]),
+      revealFdxFile: jest.fn(async () => true),
+    };
+    window.electronAPI = api as never;
+    const sent = await sendFdx(req);
+    expect(api.sendFdx).toHaveBeenCalledWith(req);
+    expect(sent.payload).toMatchObject({ ...KITCHEN, origin: 'self' });
+    expect(sent.payload?.source).toBeUndefined();
+    expect((await restoreFdxBackup(restoreReq)).payload).toMatchObject(KITCHEN);
+    expect(api.restoreFdxBackup).toHaveBeenCalledWith(restoreReq);
+    expect(await probeFdx('C:/scripts/p.fdx')).toBe(probe);
+    expect(await listFdxBackups('C:/scripts/p.fdx')).toEqual([entry]);
+    expect(await revealFdxFile('C:/scripts/p.fdx')).toBe(true);
+    expect(api.revealFdxFile).toHaveBeenCalledWith('C:/scripts/p.fdx');
+  });
+
+  it('resultado sem payload (ou com .fdx) passa como veio', async () => {
+    const refused: FdxSendResult = { ok: false, refusal: 'base-changed', message: 'p.fdx changed', scenes: [] };
+    const withFdx: FdxSendResult = { ok: true, scenes: [], payload: fdx };
+    window.electronAPI = { sendFdx: jest.fn().mockResolvedValueOnce(refused).mockResolvedValueOnce(withFdx) } as never;
+    expect(await sendFdx(req)).toBe(refused);
+    expect((await sendFdx(req)).payload).toBe(fdx);
+  });
+
+  it('fora do desktop (ou shell antigo): recusa, null, [], false', async () => {
+    const noShell = { ok: false, refusal: 'io', message: 'Sending needs the desktop app.', scenes: [] };
+    window.electronAPI = {} as never; // shell antigo, sem os canais da fase 1
+    expect(await sendFdx(req)).toEqual(noShell);
+    (isDesktop as jest.Mock).mockReturnValue(false);
+    window.electronAPI = { sendFdx: jest.fn(), probeFdx: jest.fn(), listFdxBackups: jest.fn(), restoreFdxBackup: jest.fn(), revealFdxFile: jest.fn() } as never;
+    expect(await sendFdx(req)).toEqual(noShell);
+    expect(await restoreFdxBackup(restoreReq)).toEqual(noShell);
+    expect(await probeFdx('C:/scripts/p.fdx')).toBeNull();
+    expect(await listFdxBackups('C:/scripts/p.fdx')).toEqual([]);
+    expect(await revealFdxFile('C:/scripts/p.fdx')).toBe(false);
   });
 });

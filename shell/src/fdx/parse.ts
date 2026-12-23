@@ -6,19 +6,29 @@
 // em vez de re-adivinhar a formatação de um texto achatado.
 //
 // XXE: fast-xml-parser NÃO processa DTD/entidades externas — só as 5 entidades
-// XML padrão. Não há superfície de XXE aqui.
+// XML padrão (+ as do HTML e as referências numéricas, com htmlEntities). Não há
+// superfície de XXE aqui.
 import { XMLParser } from 'fast-xml-parser';
-import type { FdxParagraph, FdxParaType, FdxScene } from '../ipc/channels';
+import type { FdxFileFlags, FdxParagraph, FdxParaType, FdxScene } from '../ipc/channels';
+import { fileFlags } from './spans';
 
 const parser = new XMLParser({
   ignoreAttributes: false,
   attributeNamePrefix: '@_',
   processEntities: true,
+  // htmlEntities:true decodifica as referências numéricas (&#8217; / &#x2014;):
+  // sem isto, um texto com apóstrofo curvo escapado chegava cru ("that&#8217;s").
+  htmlEntities: true,
   // trimValues:false de propósito: o Final Draft grava um <Text> como VÁRIOS runs
   // (ex.: "CAPTAIN OWENS" -> ["CAPTAIN"," OWENS"]). Com trim, o espaço da junção
   // some e vira "CAPTAINOWENS". Sem trim, os runs preservam o espaço; o clean()
   // abaixo colapsa/trima no fim.
   trimValues: false,
+  // parseTagValue:false: um run <Text>007</Text> ou <Text>12.50</Text> fica
+  // texto; com o padrão virava número (7 / 12.5, "0x1F" -> 31, "1e3" -> 1000).
+  // O FD corta runs em fronteira de estilo/revisão/spell-check, então um número
+  // sozinho num run é comum. Atributos já ficam texto (parseAttributeValue false).
+  parseTagValue: false,
 });
 
 function asArray<T>(v: T | T[] | undefined | null): T[] {
@@ -36,6 +46,12 @@ function textOf(node: unknown): string {
 }
 
 const clean = (s: string): string => s.replace(/\s+/g, ' ').trim();
+
+/** O id do próprio Final Draft (`<Paragraph id="GUID">`, FD 13+), se houver. */
+const idOf = (p: Record<string, any> | undefined): string | undefined => {
+  const id = p?.['@_id'];
+  return id != null && String(id).length ? String(id) : undefined;
+};
 
 /** Limpa um cue de personagem: "RED (V.O.)" / "D.A. (CONT'D)" -> "RED" / "D.A." */
 const cleanCharacterName = (s: string): string =>
@@ -63,15 +79,21 @@ export interface FdxParseResult {
   /** Roteiro reconstruído como texto (slugline/ação/CUE/diálogo) — entrada da
    *  extração por IA (runBraindumpExtraction, sourceFormat 'screenplay'). */
   fullText: string;
+  /** Marcadores de produção (revisão, páginas travadas, ids): ./spans. */
+  flags: FdxFileFlags;
 }
 
 /** Parseia o XML de um .fdx. Lança se o XML for inválido (caller trata retry). */
 export function parseFdx(xml: string): FdxParseResult {
-  const doc = parser.parse(xml) as Record<string, any>;
+  // BOM UTF-8 antes do <?xml: o leitor do shell já tira, mas o parser é público.
+  const doc = parser.parse(xml.charCodeAt(0) === 0xfeff ? xml.slice(1) : xml) as Record<string, any>;
+  const flags = fileFlags(xml);
   const fd = doc?.FinalDraft;
-  if (!fd) return { scenes: [], paragraphCount: 0, characters: [], fullText: '' };
+  if (!fd) return { scenes: [], paragraphCount: 0, characters: [], fullText: '', flags };
 
-  // O corpo do roteiro é o 1º <Content> (a TitlePage tem o seu, à parte).
+  // O corpo do roteiro é o 1º <Content> (a TitlePage tem o seu, à parte). Só os
+  // <Paragraph> FILHOS dele contam: os aninhados (SceneProperties/CharacterArcBeat
+  // do FD 13, <DualDialogue>) nunca viram parágrafo do corpo por conta própria.
   const content = Array.isArray(fd.Content) ? fd.Content[0] : fd.Content;
   const paras = asArray<Record<string, any>>(content?.Paragraph);
 
@@ -89,6 +111,24 @@ export function parseFdx(xml: string): FdxParseResult {
     cur.paragraphs = paragraphs;
     scenes.push(cur);
   };
+  /** Um parágrafo do corpo da cena atual (já limpo e não vazio). */
+  const addBody = (scene: FdxScene, lineType: FdxParaType, text: string, id: string | undefined, opaque: boolean): void => {
+    const para: FdxParagraph = { type: lineType, text };
+    if (id) para.id = id;
+    if (opaque) para.opaque = true;
+    paragraphs.push(para);
+    if (lineType === 'character') {
+      const name = cleanCharacterName(text);
+      if (name) {
+        if (!scene.characters.includes(name)) scene.characters.push(name);
+        allChars.add(name);
+      }
+      ftLines.push('', text);
+    } else {
+      body.push(text);
+      ftLines.push(text);
+    }
+  };
   for (const p of paras) {
     const type = String(p?.['@_Type'] ?? '');
     const text = clean(textOf(p?.Text));
@@ -105,23 +145,28 @@ export function parseFdx(xml: string): FdxParseResult {
         characters: [],
         paragraphs: [],
       };
+      const headingId = idOf(p);
+      if (headingId) cur.headingId = headingId;
       idx++;
       body = [];
       paragraphs = [];
       if (text) ftLines.push('', text);
     } else if (cur) {
-      if (!text) continue; // parágrafo vazio (linha em branco do FD) — não é bloco
-      paragraphs.push({ type: lineType, text });
-      if (lineType === 'character') {
-        const name = cleanCharacterName(text);
-        if (name) {
-          if (!cur.characters.includes(name)) cur.characters.push(name);
-          allChars.add(name);
+      // <DualDialogue>: o FD grava o bloco como um <Paragraph> invólucro (sem
+      // <Text>, Type ausente ou o do 1º cue) com os <Paragraph Type="Character|
+      // Parenthetical|Dialogue"> DENTRO. Antes essas falas sumiam da cena; agora
+      // entram como parágrafos normais, marcados opaque (o app não representa a
+      // fala dupla), e a cena inteira fica opaque: nunca é remendada.
+      const dual = p?.DualDialogue != null;
+      if (dual) cur.opaque = true;
+      // parágrafo vazio (linha em branco do FD) — não é bloco
+      if (text) addBody(cur, lineType, text, idOf(p), dual);
+      if (!dual) continue;
+      for (const block of asArray<Record<string, any>>(p.DualDialogue)) {
+        for (const q of asArray<Record<string, any>>(block?.Paragraph)) {
+          const qText = clean(textOf(q?.Text));
+          if (qText) addBody(cur, lineTypeOf(String(q?.['@_Type'] ?? '')), qText, idOf(q), true);
         }
-        ftLines.push('', text);
-      } else {
-        body.push(text);
-        ftLines.push(text);
       }
     }
   }
@@ -136,5 +181,5 @@ export function parseFdx(xml: string): FdxParseResult {
     if (t) title = t;
   }
 
-  return { title, scenes, paragraphCount: paras.length, characters: [...allChars], fullText: ftLines.join('\n').trim() };
+  return { title, scenes, paragraphCount: paras.length, characters: [...allChars], fullText: ftLines.join('\n').trim(), flags };
 }

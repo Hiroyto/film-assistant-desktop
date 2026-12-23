@@ -4,7 +4,19 @@
 // IPC de dados (db.query) é adicionado na Tarefa 07.
 
 import { contextBridge, ipcRenderer, IpcRendererEvent } from 'electron';
-import { IPC, DeepLinkPayload, OsEvent, UpdatePayload, MenuEvent, FdxPayload } from './ipc/channels';
+import {
+  IPC,
+  DeepLinkPayload,
+  OsEvent,
+  UpdatePayload,
+  MenuEvent,
+  FdxPayload,
+  FdxSendRequest,
+  FdxSendResult,
+  FdxProbeResult,
+  FdxBackupEntry,
+  FdxRestoreRequest,
+} from './ipc/channels';
 import { IS_TEST, TEST_IPC } from './test/testState';
 
 /** Helper: inscreve em um canal e retorna unsubscribe. */
@@ -51,7 +63,7 @@ const api = {
   /** Relaunch para instalar o update baixado (SCR-0029). */
   installUpdate: (): Promise<void> => ipcRenderer.invoke(IPC.UPDATE_INSTALL),
 
-  // --- Protótipo coworking .fdx (SOMENTE LEITURA) ---------------------------
+  // --- Cowork de roteiro (.fdx / .fountain) ----------------------------------
   /** Abre um seletor de .fdx e começa a observá-lo. Retorna o snapshot inicial. */
   openFdx: (): Promise<FdxPayload | null> => ipcRenderer.invoke(IPC.FDX_OPEN),
   /** Volta a observar um .fdx conhecido (sem seletor). null = o arquivo sumiu. */
@@ -61,6 +73,16 @@ const api = {
   /** Inscreve handler para mudanças do .fdx observado. Retorna unsubscribe. */
   onFdxChanged: (handler: (payload: FdxPayload) => void): (() => void) =>
     subscribe<FdxPayload>(IPC.FDX_CHANGED, handler),
+  /** "Send to Final Draft": remenda o .fdx observado (dryRun = só confere). */
+  sendFdx: (req: FdxSendRequest): Promise<FdxSendResult> => ipcRenderer.invoke(IPC.FDX_SEND, req),
+  /** Sonda o arquivo observado: aberto no Final Draft? marcadores de produção? */
+  probeFdx: (path: string): Promise<FdxProbeResult> => ipcRenderer.invoke(IPC.FDX_PROBE, { path }),
+  /** As cópias que o shell guardou do arquivo observado (mais nova primeiro). */
+  listFdxBackups: (path: string): Promise<FdxBackupEntry[]> => ipcRenderer.invoke(IPC.FDX_BACKUPS, { path }),
+  /** Restaura uma cópia por cima do arquivo observado (guarda os bytes atuais antes). */
+  restoreFdxBackup: (req: FdxRestoreRequest): Promise<FdxSendResult> => ipcRenderer.invoke(IPC.FDX_RESTORE, req),
+  /** Mostra na pasta: o arquivo observado, a cópia visível ou uma cópia dele. */
+  revealFdxFile: (path: string): Promise<boolean> => ipcRenderer.invoke(IPC.FDX_REVEAL, { path }),
 };
 
 contextBridge.exposeInMainWorld('electronAPI', api);

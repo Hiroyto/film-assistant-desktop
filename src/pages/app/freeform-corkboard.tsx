@@ -4945,7 +4945,7 @@ export default function FreeformCorkboard() {
     const coworkFile = fdxCoworkFileFor(storyId);
     if (coworkFile) {
       setBraindumpPhase('error');
-      setBraindumpMsg(`This story is coworking with ${coworkFile}, so its screenplay comes from that file. Stop the cowork to import another script.`);
+      setBraindumpMsg(`This story is coworking with ${coworkFile}, so its screenplay is kept in step with that file. Stop the cowork to import another script.`);
       return;
     }
     setBraindumpOpen(false);

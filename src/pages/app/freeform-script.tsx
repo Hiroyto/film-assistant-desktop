@@ -28,8 +28,12 @@ import { Extension } from '@tiptap/core';
 import { DOMSerializer } from '@tiptap/pm/model';
 import { Plugin, PluginKey } from '@tiptap/pm/state';
 import ScriptEditor from '../../components/Scripts/ScriptEditor';
-import { FdxCoworkLockBar, useFdxCoworkLock } from '../../components/widgets/FdxCoworkLockBar';
-import { fdxFilePagesFor, fdxScriptOrderFor } from '../../lib/fdxSync';
+import { CoworkBar } from '../../components/widgets/CoworkBar';
+import { fdxCoworkWroteSince, rebaseFdxCardToScript, setFdxScriptPending, type FdxScriptHolder } from '../../lib/fdxSync';
+import {
+  carveVerdict, createScriptSaveTracker, openScriptPage, releaseAfterFinalSave, stateAfterLoad, stateAfterSave,
+} from '../../lib/scriptCoworkSave';
+import type { ScriptSaveState } from '../../lib/scriptCoworkSave';
 import {
   listProjectEntities,
   listBraindumps,
@@ -254,9 +258,7 @@ function tagFirstParagraph(html: string, eventId: string): string {
 }
 
 // ---- Left navigator model: the outline in shell form ------------------------
-// note: why a scene the cowork file keeps is not on the board (card in the
-// Trash, parked, backstory); shown beside the title, never part of it.
-type NavScene = { eventId: string; scNo: number; title: string; note?: string };
+type NavScene = { eventId: string; scNo: number; title: string };
 type NavSection = { seqId: string | null; title: string; color: string; scenes: NavScene[] };
 // A sequence that exists on the board with NO scenes yet. The navigator used
 // to build sections by walking the SPINE, so an empty sequence never appeared
@@ -542,7 +544,11 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
     window.addEventListener('keydown', onKey, true);
     return () => window.removeEventListener('keydown', onKey, true);
   }, [isFullscreen]);
-  const [saveState, setSaveState] = useState<'idle' | 'dirty' | 'saving' | 'saved' | 'error'>('idle');
+  const [saveState, setSaveState] = useState<ScriptSaveState>('idle');
+  // The save state as of the last render, for callbacks that run outside one
+  // (the cowork reload gate, the carve's hold on the cowork engine).
+  const saveStateRef = useRef(saveState);
+  saveStateRef.current = saveState;
   // Background-work indicator: TRUE while a scratch generation is in flight
   // (real signal, guard-tracked) or within the optimistic window after a
   // scene-extraction enqueue (that lane has no completion signal in this
@@ -966,24 +972,29 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
   const seqOfEventRef = useRef<Map<string, string>>(new Map());
   const getAllHTMLRef = useRef<(() => string) | null>(null);
   const getAllEditorsRef = useRef<(() => Editor[]) | null>(null);
-  // COWORK LOCK (FdxCoworkLockBar): read-only while a .fdx coworks this story
-  // — two writers of save-scene-text would overwrite each other — unless the
-  // writer unlocks editing (with the warning). The ref is what the save and
-  // extraction entry points read; the effect next to handleEditorReady locks
-  // the page editors themselves.
-  const coworkLock = useFdxCoworkLock(storyId);
-  const coworkReadOnlyRef = useRef(coworkLock.readOnly);
-  coworkReadOnlyRef.current = coworkLock.readOnly;
-  // While locked, the file's scene order (lib/fdxSync): the load rebuilds when
-  // it changes. Recomputed on every engine emit (useFdxCoworkLock subscribes).
-  const fileOrderKey = coworkLock.readOnly && storyId && !scopeSceneId ? (fdxScriptOrderFor(storyId) ?? []).join('|') : '';
   const saveTimerRef = useRef<number | null>(null);
   // Save freeze for the carve window: a queued debounced save walking the
   // PRE-reload document re-persists stale scratch right after the carve
   // clears it (observed live 2026-07-07: scratch left holding the carved
   // generation's text, re-carving on every load). Set when a carve starts
-  // persisting; lifted by the load effect after the remount.
-  const carvingRef = useRef(false);
+  // persisting; lifted by the load effect after the remount. 'flush' = the
+  // pages are frozen and what was typed is being saved (the document is still
+  // the truth, so leaving may save it); 'write' = the carve's own writes;
+  // 'reload' = the rebuild after it is loading (the replaced document is still
+  // mounted for a frame, and its last good walk is the old one).
+  const carvingRef = useRef<false | 'flush' | 'write' | 'reload'>(false);
+  // The header says so while the carve has the pages frozen.
+  const [placing, setPlacing] = useState(false);
+  // The cowork engine wrote pages of this story since the document was built
+  // (see the ff-fdx-synced listener next to scheduleSave); every load clears it.
+  const coworkWrotePagesRef = useRef(false);
+  // Edits vs saves, and when each region's baseline was read or saved (see
+  // lib/scriptCoworkSave): a save never reports 'saved' over text typed while
+  // it ran, and a region saved over a cowork write tells the engine.
+  const saveTrackerRef = useRef(createScriptSaveTracker());
+  // A cowork dialog (Review & send, Backups, Undo) is open in the CoworkBar:
+  // the page does not rebuild under it (the dialog lives in the bar).
+  const coworkDialogOpenRef = useRef(false);
   const authRef = useRef<typeof auth>(null);
   authRef.current = auth;
 
@@ -991,7 +1002,13 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
   useEffect(() => {
     if (!storyId) { setError('No storyId in URL'); setLoading(false); return; }
     console.info('[freeform-script] build', FF_SCRIPT_BUILD);
-    carvingRef.current = false; // fresh document: saves resume
+    // A carve just rewrote the server's pages: nothing may save from the document
+    // it replaced (a tab hidden during this load put the carved scratch back)
+    // until the fresh one is in place, below.
+    if (carvingRef.current) { carvingRef.current = 'reload'; lastGoodWalkRef.current = null; }
+    setPlacing(false);
+    coworkWrotePagesRef.current = false; // fresh document: built from the server's pages
+    saveTrackerRef.current.loaded(Date.now()); // every region's baseline is read from now on
     // The editor must remount ONLY with fresh parts: the reloadTick key
     // change remounts it instantly, and without this gate the new instance
     // seeds from the PREVIOUS load's initialContent (PaginatedEditor ignores
@@ -1028,9 +1045,25 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
         let bds: { projectId: string; braindumps: any[] };
         let stexts: { projectId: string; sceneTexts: Array<{ eventId: string; html: string; updatedAt: string; stale?: boolean }> };
         const warmed = takeScriptPrefetch(storyId);
-        const warmBundle = warmed ? await warmed.catch(() => null) : null;
+        let warmBundle = warmed ? await warmed.catch(() => null) : null;
+        // The cowork engine wrote a scene's pages AFTER the warm read (a Final
+        // Draft save landed between the hover and the click): this page would
+        // show the old text, and nothing rebuilds it (the engine's ff-fdx-synced
+        // fired before this page listened), so a carve extending that scene
+        // waited for ever. Read again instead.
+        if (warmBundle?.entities?.entities?.some((e: ProjectEntity) => e.type === 'event' && fdxCoworkWroteSince(storyId, e.id, warmBundle!.readAt))) {
+          warmBundle = null;
+        }
+        // When this document's regions were read (set below, only if this load
+        // is still the current one: a cancelled warm load dated them back).
+        let readAt: number | null = null;
         if (warmBundle) {
           ({ entities, bds, stexts } = warmBundle);
+          // The warm bundle was read up to 15 s before this mount: every
+          // region's baseline dates from that read, so a cowork write in
+          // between counts as after it (lib/scriptCoworkSave) and saving that
+          // region turns into a conflict, never a silent replace.
+          readAt = Math.min(Date.now(), warmBundle.readAt);
         } else {
           const RETRY_DELAYS = [1800, 4000];
           const entitiesWithRetry = (async () => {
@@ -1050,23 +1083,14 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
           ]);
         }
         if (cancelled || !entities) return;
-        // COWORK LOCK, part 2: while the cowork is locked the FILE is the
-        // screenplay. Scene set and order come from the cowork's scene map, in
-        // file order, not from the board's edges, so moving, trashing, parking
-        // or "backstory"-ing a card on the board no longer reshapes the script.
-        // null = follow the board (no cowork, editing unlocked, scoped editor,
-        // or the first sync hasn't landed yet).
-        const lockedHere = !scopeSceneId && coworkReadOnlyRef.current;
-        const fileOrder = lockedHere ? fdxScriptOrderFor(storyId) : null;
-        const fileIds = new Set(fileOrder ?? []);
-        // Parked scenes are not in the script (unless the file still has them);
-        // a scoped editor holds only its one scene (characters and the rest
-        // stay for autofill).
+        if (readAt !== null) saveTrackerRef.current.loaded(readAt);
+        // Parked scenes are not in the script; a scoped editor holds only
+        // its one scene (characters and the rest stay for autofill).
         entities = {
           ...entities,
           entities: entities.entities.filter((e: ProjectEntity) => scopeSceneId
             ? ((e.type !== 'event' && e.type !== 'sequence') || e.id === scopeSceneId)
-            : (e as any).state !== 'parked' || fileIds.has(e.id)),
+            : (e as any).state !== 'parked'),
         };
         setGraphData(entities); // proxy/full cards read this; refreshed on open
         void saveStoredGraph(storyId, { payload: entities }); // FIL-518: keep the shelf warm
@@ -1081,10 +1105,7 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
         const staleByEvent = new Map(
           stexts.sceneTexts.filter((s) => s.eventId !== '__scratch__').map((s) => [s.eventId, s.stale === true]),
         );
-        // Locked: no scratch. It is text typed HERE, which the file
-        // doesn't have, and its carve reconciliation below would write scene
-        // texts behind the lock. It comes back, untouched, once editing unlocks.
-        let scratchHtml = scopeSceneId || lockedHere ? '' : (stexts.sceneTexts.find((s) => s.eventId === '__scratch__')?.html ?? '');
+        let scratchHtml = scopeSceneId ? '' : (stexts.sceneTexts.find((s) => s.eventId === '__scratch__')?.html ?? '');
 
         // ---- Scratch reconciliation (refresh-proof) ----
         // Seed the extracted-hash set from the STORED scratch braindump prose:
@@ -1209,29 +1230,19 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
             .filter((c: any) => c.name),
         );
 
-        let spine: ProjectEntity[];
-        if (fileOrder) {
-          // The file's order, whatever the board says. A card the board trashed,
-          // parked or marked backstory keeps its scene here: the file has it.
-          const entityById = new Map(entities.entities.map((e: ProjectEntity) => [e.id, e]));
-          spine = fileOrder
-            .map((id) => entityById.get(id))
-            .filter((e): e is ProjectEntity => !!e && e.type === 'event');
-        } else {
-          const events = entities.entities.filter(
-            (e: ProjectEntity) => e.type === 'event' && !e.deleted_at && e.narrative_status !== 'backstory' && !retiredIds.has(e.id),
-          );
-          // Same told order as the board's spine + SC numbers (orderSpineUnits),
-          // so the navigator can never disagree with the outline it mirrors.
-          spine = toldOrderEvents(
-            entities.entities.filter((e: ProjectEntity) => !e.deleted_at && !retiredIds.has(e.id)
-              && !(e.type === 'event' && e.narrative_status === 'backstory')),
-            entities.edges?.precedes ?? [],
-            entities.edges?.contains ?? [],
-            (entities.edges as any)?.sequence_precedes ?? [],
-            (entities.edges as any)?.cross_precedes ?? [],
-          ).filter((e: ProjectEntity) => events.some((x: ProjectEntity) => x.id === e.id));
-        }
+        const events = entities.entities.filter(
+          (e: ProjectEntity) => e.type === 'event' && !e.deleted_at && e.narrative_status !== 'backstory' && !retiredIds.has(e.id),
+        );
+        // Same told order as the board's spine + SC numbers (orderSpineUnits),
+        // so the navigator can never disagree with the outline it mirrors.
+        const spine = toldOrderEvents(
+          entities.entities.filter((e: ProjectEntity) => !e.deleted_at && !retiredIds.has(e.id)
+            && !(e.type === 'event' && e.narrative_status === 'backstory')),
+          entities.edges?.precedes ?? [],
+          entities.edges?.contains ?? [],
+          (entities.edges as any)?.sequence_precedes ?? [],
+          (entities.edges as any)?.cross_precedes ?? [],
+        ).filter((e: ProjectEntity) => events.some((x: ProjectEntity) => x.id === e.id));
 
         // ---- Left navigator: sequences group their member scenes (one section
         // per sequence at its first occurrence in the spine, same semantics as
@@ -1246,30 +1257,9 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
         const sections: NavSection[] = [];
         const sectionBySeq = new Map<string, NavSection>();
         const statuses = new Map<string, SceneStatus>();
-        // A scene's pages. Following the file, the file's own pages first (the
-        // server can lag behind it: a card in the Trash the engine no longer
-        // writes, a card just restored); the server's otherwise.
-        const filePages = new Map<string, string | null>();
-        const pagesFor = (id: string): string | undefined => {
-          if (fileOrder) {
-            if (!filePages.has(id)) filePages.set(id, fdxFilePagesFor(storyId, id));
-            const f = filePages.get(id);
-            if (f) return f;
-          }
-          return savedByEvent.get(id);
-        };
         spine.forEach((ev, i) => {
-          // Following the file, a scene whose card left the board says so
-          // (the file still has it, so the script keeps it).
-          const note = !fileOrder ? undefined
-            : ev.deleted_at ? 'card in Trash'
-            : (ev as any).state === 'parked' ? 'card parked'
-            : ev.narrative_status === 'backstory' ? 'backstory on the board'
-            : undefined;
-          const row: NavScene = { eventId: ev.id, scNo: i + 1, title: ev.working_title ?? 'Untitled scene', ...(note ? { note } : {}) };
-          // Following the file, the rail is one flat list in file order: the
-          // board's beats group by board order, which the file doesn't share.
-          const sid = fileOrder ? null : seqOfEvent.get(ev.id) ?? null;
+          const row: NavScene = { eventId: ev.id, scNo: i + 1, title: ev.working_title ?? 'Untitled scene' };
+          const sid = seqOfEvent.get(ev.id) ?? null;
           if (sid) {
             const existing = sectionBySeq.get(sid);
             if (existing) { existing.scenes.push(row); }
@@ -1291,12 +1281,7 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
           }
           statuses.set(
             ev.id,
-            // Following the file: the pages shown are the file's, so a scene
-            // with pages is written, and no cleared-scene decision is offered
-            // (the file decides the scenes).
-            fileOrder
-              ? (pagesFor(ev.id) ? (staleByEvent.get(ev.id) ? 'stale' : 'written') : 'unwritten')
-              : savedByEvent.has(ev.id)
+            savedByEvent.has(ev.id)
               ? (staleByEvent.get(ev.id) ? 'stale' : 'written')
               // Cleared = the writer emptied this scene's pages and has not
               // yet decided keep-vs-trash (red dot, FIL-520 round 4). A
@@ -1312,8 +1297,8 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
         // EMPTY SEQUENCES (2026-09-08). The walk above only emits a section
         // where a scene occurs, so sequences with no scenes vanish. Insert
         // them at their own rank in the sequence chain, which is where the
-        // writer sees them on the board. (Not while following the file.)
-        if (!fileOrder) {
+        // writer sees them on the board.
+        {
           const seqPre = ((entities.edges as any)?.sequence_precedes ?? []) as { from: string; to: string }[];
           const nextOf = new Map(seqPre.map((e) => [e.from, e.to]));
           const heads = new Set(seqById.keys());
@@ -1349,8 +1334,7 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
         // scene sorted by whichever scene happened to precede it and the empty
         // sequence fell to the tail, so the board and the rail disagreed about
         // the same placement (Ben, 2026-09-08). Honour the cross edges here.
-        // (Not while following the file: there are no beat sections.)
-        if (!fileOrder) {
+        {
           const cross = ((entities.edges as any)?.cross_precedes ?? []) as { from: string; to: string }[];
           const idxOfSeq = (id: string) => sections.findIndex((x) => x.seqId === id);
           const idxOfEventSec = (id: string) => sections.findIndex((x) => x.scenes.some((sc) => sc.eventId === id));
@@ -1385,7 +1369,7 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
           const title = ev.working_title ?? 'Untitled scene';
           let regionHtml = '';
           let persisted = '';
-          const saved = pagesFor(ev.id); // following the file: the file's pages first
+          const saved = savedByEvent.get(ev.id);
           if (saved) {
             regionHtml = tagFirstParagraph(saved, ev.id);
             persisted = regionHtml;
@@ -1472,6 +1456,7 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
         }
 
         baselineRef.current = baseline;
+        carvingRef.current = false; // fresh document: saves resume
         spineOrderRef.current = spine.map((ev) => ev.id);
         titleByIdRef.current = new Map(spine.map((ev) => [ev.id, ev.working_title ?? 'Untitled scene']));
         precedesRef.current = [...(entities.edges?.precedes ?? [])];
@@ -1486,7 +1471,7 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
         // sibling pairs): the guard survives the round trip and carve
         // polling resumes. Stale markers (>10 min) drop.
         try {
-          const raw = scopeSceneId || lockedHere ? null : localStorage.getItem(`ff-scratch-inflight-${storyId}`);
+          const raw = scopeSceneId ? null : localStorage.getItem(`ff-scratch-inflight-${storyId}`);
           if (raw && !scratchEnqueuedRef.current) {
             const m = JSON.parse(raw);
             // A marker whose generation already LANDED is settled business:
@@ -1512,6 +1497,10 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
         } catch { /* ignore */ }
         setSceneCount(spine.length);
         setInitialContent(parts.join('') || '<p data-line-type="scene"></p>');
+        // The new document IS the server's: a 'dirty'/'error' left by the one
+        // that was replaced (a carve kills its armed save) no longer means
+        // anything here, and stuck it held every cowork write for this story.
+        if (!cancelled) setSaveState((s) => stateAfterLoad(s, !!saveTimerRef.current));
       } catch (e: any) {
         if (!cancelled) setError(e?.message ?? 'Failed to load');
       } finally {
@@ -1519,11 +1508,7 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
       }
     })();
     return () => { cancelled = true; };
-    // coworkLock.readOnly: locking or unlocking switches the script between
-    // the file's order and the board's, so the document is rebuilt; and while
-    // locked, so does a new file order (first sync landing, scenes moved,
-    // added or removed in the file).
-  }, [storyId, reloadTick, coworkLock.readOnly, fileOrderKey]);
+  }, [storyId, reloadTick]);
 
   // ---- The document walker: ONE pass shared by saves, extraction texts and
   // the scratch/tail routing, so every consumer agrees on what is bound and
@@ -1829,31 +1814,68 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
     try { localStorage.removeItem(inflightKey); } catch { /* ignore */ }
   }, [inflightKey]);
 
-  // Resolves true when nothing is left unsaved (the relock waits on it).
-  const runSave = useCallback(async (): Promise<boolean> => {
+  // true = everything this save saw reached the server. `carve`: the carve's
+  // own flush of what was typed before it froze the saves (attemptScratchRebuild).
+  // `leaving`: the page's last save. It sends every part AT ONCE, and it is the
+  // only one a page that left may run: the writer may have the script open again
+  // and saved more by now, so nothing here may send this document later.
+  const runSaveOnce = useCallback(async (opts?: { carve?: boolean; leaving?: boolean }): Promise<boolean> => {
     const a = authRef.current;
     if (!a || !storyId) return false;
-    if (coworkReadOnlyRef.current) return true; // cowork lock: nothing persists from here
-    if (carvingRef.current) return false; // carve window: the document is mid-rebind
-    let ok = true;
+    const leaving = !!opts?.leaving;
+    const left = (): boolean => !leaving && liveStoryRef.current !== storyId;
+    if (left()) return false;
+    // carve window: the document is mid-rebind
+    if (carvingRef.current && !opts?.carve && !(leaving && carvingRef.current === 'flush')) return false;
+    // This document's baselines: an answer that arrives after a reload (or a
+    // story switch) must not land on the next document's.
+    const baseline = baselineRef.current;
+    const sent: Array<Promise<void>> = [];
+    /** One part of the save. Leaving: sent now, without waiting for the one before. */
+    const part = async (run: () => Promise<void>): Promise<void> => {
+      const p = run();
+      if (leaving) sent.push(p);
+      else await p;
+    };
+    // A part that did not reach the server (the scratch, a whole-scene clear)
+    // ends the save as 'error', never 'saved': with 'saved' the cowork engine
+    // stops holding its page writes and this page rebuilds from the server over
+    // the text that was not saved (stateAfterSave).
+    let failed = false;
+    // A scene's pages reached the server (a region saved or a whole scene
+    // cleared): say so once per save, so the cowork engine (lib/fdxSync)
+    // recounts the changes still to send to the screenplay file. The engine
+    // throttles; nothing listens without a cowork.
+    let pagesSaved = false;
+    const announcePagesSaved = () => {
+      if (!pagesSaved) return;
+      try { window.dispatchEvent(new CustomEvent('ff-script-saved', { detail: { storyId } })); } catch { /* no window */ }
+    };
+    // What this save has seen: text typed while it runs keeps the state 'dirty'
+    // (its own debounced save is already armed), never 'saved' over it.
+    const tracker = saveTrackerRef.current;
+    const editsSeen = tracker.begin();
     // Degraded walks still save — from the snapshot, never the truncation.
     const { collected, degraded } = reliableCollect();
     const { regions, ledgers, unboundHtml, unboundText, scratchLedger } = collected;
     // Unbound content persists as the scratch buffer — captured, unbound,
     // structure decided later by extraction (never a premature scene mint).
     if (!scopeRef.current && unboundText.trim() !== '' && unboundHtml !== scratchBaselineRef.current) {
-      try {
-        await saveSceneText({ projectId: storyId, eventId: SCRATCH, html: unboundHtml, ledger: scratchLedger }, a.token);
-        scratchBaselineRef.current = unboundHtml;
-      } catch (e) {
-        console.warn('[freeform-script] scratch save failed', e);
-        ok = false;
-      }
+      await part(async () => {
+        try {
+          await saveSceneText({ projectId: storyId, eventId: SCRATCH, html: unboundHtml, ledger: scratchLedger }, a.token);
+          if (baselineRef.current === baseline) scratchBaselineRef.current = unboundHtml;
+        } catch (e) {
+          failed = true;
+          console.warn('[freeform-script] scratch save failed', e);
+        }
+      });
+      if (left()) return false; // the save of the exit sent the rest
     }
     const dirty: Array<{ eventId: string; html: string }> = [];
     for (const [eventId, html] of regions) {
-      if (!baselineRef.current.has(eventId)) continue; // not one of ours
-      const base = baselineRef.current.get(eventId);
+      if (!baseline.has(eventId)) continue; // not one of ours
+      const base = baseline.get(eventId);
       // A region that is still just the untouched skeleton line never persists.
       const textOnly = html.replace(/<[^>]*>/g, '').trim();
       if (!base && textOnly === '') continue;
@@ -1880,7 +1902,7 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
     // written region to still have content before any clear may persist. This
     // blocks only the pathological all-empty walk; a normal single-scene delete
     // (other scenes still present) is untouched.
-    const anyRegionHasContent = Array.from(baselineRef.current.entries()).some(([eid, b]) => {
+    const anyRegionHasContent = Array.from(baseline.entries()).some(([eid, b]) => {
       if (eid === SCRATCH || !b) return false;
       const cur = regions.get(eid);
       return cur !== undefined && cur.replace(/<[^>]*>/g, '').trim() !== '';
@@ -1888,35 +1910,59 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
     if (!degraded && !anyRegionHasContent) {
       console.warn('[freeform-script] mass-clear BLOCKED: the whole document read empty (likely a reload race); no scene text cleared.');
     }
+    const clearScene = async (eventId: string, emptied: boolean): Promise<void> => {
+      try {
+        await saveSceneText({ projectId: storyId, eventId, html: '' }, a.token);
+        pagesSaved = true;
+        baseline.set(eventId, '');
+        extractBaselineRef.current.delete(eventId);
+        setStatusById((cur) => {
+          const next = new Map(cur);
+          next.set(eventId, 'cleared');
+          return next;
+        });
+        console.info('[freeform-script] whole-scene deletion persisted (pages cleared)', { eventId, emptied });
+      } catch (e) {
+        failed = true;
+        console.warn('[freeform-script] whole-scene clear failed (will retry next save)', e);
+      }
+    };
     if (!degraded && anyRegionHasContent) {
-      for (const [eventId, base] of baselineRef.current) {
+      for (const [eventId, base] of baseline) {
         if (eventId === SCRATCH || !base) continue;
         const cur = regions.get(eventId);
         const emptied = cur !== undefined && cur.replace(/<[^>]*>/g, '').trim() === '';
         if (cur !== undefined && !emptied) continue; // real pages present
-        try {
-          await saveSceneText({ projectId: storyId, eventId, html: '' }, a.token);
-          baselineRef.current.set(eventId, '');
-          extractBaselineRef.current.delete(eventId);
-          setStatusById((cur2) => {
-            const next = new Map(cur2);
-            next.set(eventId, 'cleared');
-            return next;
-          });
-          console.info('[freeform-script] whole-scene deletion persisted (pages cleared)', { eventId, emptied });
-        } catch (e) {
-          console.warn('[freeform-script] whole-scene clear failed (will retry next save)', e);
-          ok = false;
-        }
+        await part(() => clearScene(eventId, emptied));
+        if (left()) { announcePagesSaved(); return false; }
       }
     }
-    if (dirty.length === 0) { setSaveState((s) => (s === 'dirty' ? 'saved' : s)); return ok; }
+    if (dirty.length === 0) {
+      await Promise.all(sent);
+      const settled = tracker.settle(editsSeen);
+      setSaveState((s) => stateAfterSave(s, { failed, wrote: false, settled }));
+      announcePagesSaved();
+      return !failed;
+    }
     setSaveState('saving');
     try {
-      for (const { eventId, html } of dirty) {
-        const wasDeclared = (baselineRef.current.get(eventId) ?? '') === '';
+      const saveRegion = async ({ eventId, html }: { eventId: string; html: string }): Promise<void> => {
+        const wasDeclared = (baseline.get(eventId) ?? '') === '';
+        // The cowork engine wrote this scene's pages after this region was read
+        // (a Final Draft save landed while the writer was not typing, and they
+        // typed here before the page rebuilt): this save goes over that write.
+        // The engine takes this region's baseline as the card's base again, so
+        // its next round sees a conflict instead of a silent overwrite.
+        const regionBase = baseline.get(eventId) ?? '';
+        const overCowork = fdxCoworkWroteSince(storyId, eventId, tracker.regionBaseAt(eventId));
+        const saveStartedAt = Date.now();
         await saveSceneText({ projectId: storyId, eventId, html, ledger: ledgers.get(eventId) }, a.token);
-        baselineRef.current.set(eventId, html);
+        pagesSaved = true;
+        baseline.set(eventId, html);
+        if (baselineRef.current === baseline) tracker.regionSaved(eventId, saveStartedAt);
+        // An EMPTY region base counts too (a scene cleared here, or not yet
+        // written): the engine takes it as "no pages" and still sees the conflict.
+        if (overCowork) void rebaseFdxCardToScript(storyId, eventId, regionBase);
         // PROMOTION. A declared region just received its first pages, so it
         // stops being provisional and becomes a region like any other: the
         // baseline above is what binds it from here on, and registering its
@@ -1936,7 +1982,12 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
           declaredAnchorsRef.current.delete(eventId);
           console.info('[freeform-script] declared scene promoted to a real region', { eventId, chars: html.replace(/<[^>]*>/g, '').trim().length });
         }
+      };
+      for (const d of dirty) {
+        await part(() => saveRegion(d));
+        if (left()) return false;
       }
+      await Promise.all(sent);
       setStatusById((cur) => {
         const next = new Map(cur);
         for (const { eventId, html } of dirty) {
@@ -1951,42 +2002,30 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
         }
         return next;
       });
-      setSaveState('saved');
-      return ok;
+      const settled = tracker.settle(editsSeen);
+      setSaveState((s) => stateAfterSave(s, { failed, wrote: true, settled }));
+      return !failed;
     } catch (e) {
       console.warn('[freeform-script] save failed', e);
       setSaveState('error');
       return false;
+    } finally {
+      // Also after a partial failure: the scenes saved before it did land.
+      announcePagesSaved();
     }
   }, [storyId, reliableCollect]);
-
-  // "Back to read-only" rebuilds the document in the file's order (the load
-  // effect depends on the lock), so unsaved text would be thrown away with the
-  // old document. Freeze the editors (no keystroke lands mid-flush), flush, and
-  // lock only when the save came back clean. A failed save keeps editing on,
-  // with the save error showing; a carve in progress is waited out.
-  const relockingRef = useRef(false);
-  const [relockNote, setRelockNote] = useState<string | null>(null);
-  const relockSafely = useCallback(async () => {
-    if (relockingRef.current) return;
-    relockingRef.current = true;
-    setRelockNote(null);
-    const eds = getAllEditorsRef.current?.() ?? [];
-    for (const ed of eds) { if (!ed.isDestroyed) ed.setEditable(false); }
-    try {
-      for (let attempt = 0; ; attempt++) {
-        if (saveTimerRef.current) { window.clearTimeout(saveTimerRef.current); saveTimerRef.current = null; }
-        if (await runSave()) { coworkLock.relock(); return; }
-        if (!carvingRef.current || attempt >= 10) break;
-        await new Promise((r) => window.setTimeout(r, 1500)); // a carve rebinds in seconds
-      }
-      for (const ed of eds) { if (!ed.isDestroyed) ed.setEditable(true); }
-      setRelockNote('Not back to read-only yet: some text has not saved. Copy it somewhere safe, then try again.');
-    } finally {
-      relockingRef.current = false;
-    }
-  }, [coworkLock, runSave]);
-  const lockForBar = useMemo(() => ({ ...coworkLock, relock: () => { void relockSafely(); } }), [coworkLock, relockSafely]);
+  // Saves still in flight: the carve waits for them before it writes and
+  // rebuilds (one that failed after the rebuild took its text with no
+  // warning), and so does leaving the page before it releases the engine.
+  const savesInFlightRef = useRef<Set<Promise<boolean>>>(new Set());
+  const runSave = useCallback((opts?: { carve?: boolean; leaving?: boolean }): Promise<boolean> => {
+    const run = runSaveOnce(opts);
+    const inFlight = savesInFlightRef.current;
+    inFlight.add(run);
+    const done = (): void => { inFlight.delete(run); };
+    run.then(done, done);
+    return run;
+  }, [runSaveOnce]);
 
   // ---- Scene-exit extraction trigger (design doc build step 4) --------------
   // A scene whose region text changed extracts when the writer's attention
@@ -2044,30 +2083,92 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
     } catch { /* best-effort */ }
   }, [storyId]);
 
+  // The cowork engine (lib/fdxSync) holds its page writes for this story while
+  // text typed here waits to save — and while the carve writes pages itself:
+  // an engine write to the scene the continuation extends would race it.
+  const carveHoldRef = useRef(false);
+  // The story this page is on screen for (null once it unmounts or switches
+  // story). After that, a carve still finishing and a poll timer still firing
+  // must neither hold the engine nor start anything: the unmount belt below
+  // releases the engine after the last save, and nothing would release it
+  // again (saveStateRef stays frozen at the last render, often 'dirty').
+  // Declared before the flush and unmount effects: their cleanups run after
+  // this one's.
+  const liveStoryRef = useRef<string | null>(null);
+  // No newer page of this story opened since this one did (openScriptPage).
+  const newestPageRef = useRef<() => boolean>(() => true);
+  // This page, for the engine: its hold is its own (a page that left and still
+  // saves does not release the next one's), and the engine's Sync now asks it to
+  // save what it holds first (flushScriptSave below; a save that failed was
+  // never tried again, and every round held).
+  const coworkHolderRef = useRef<FdxScriptHolder>({});
+  useEffect(() => {
+    liveStoryRef.current = storyId ?? null;
+    if (storyId) newestPageRef.current = openScriptPage(storyId);
+    return () => { liveStoryRef.current = null; carveHoldRef.current = false; };
+  }, [storyId]);
+  const syncCoworkPending = useCallback(() => {
+    if (!storyId || liveStoryRef.current !== storyId) return; // gone: the unmount belt releases
+    const st = saveStateRef.current;
+    setFdxScriptPending(storyId, carveHoldRef.current || st === 'dirty' || st === 'saving' || st === 'error', coworkHolderRef.current);
+  }, [storyId]);
+  // The carve finished while a cowork dialog was open: its reload waits for
+  // the dialog to close (the dialog lives in the bar, which the reload unmounts).
+  const carveReloadPendingRef = useRef(false);
+  // While the carve writes, the pages take no typing: what it saves comes from
+  // ONE walk of the document, and the reload right after rebuilds the document
+  // from the server, so text typed in between vanished without a warning.
+  // Writer input only (no update event); the reload remounts editable pages.
+  const setPagesEditable = useCallback((on: boolean) => {
+    setPlacing(!on);
+    for (const ed of getAllEditorsRef.current?.() ?? []) {
+      try { if (!ed.isDestroyed) ed.setEditable(on, false); } catch { /* page tearing down */ }
+    }
+  }, []);
+  // The carve running, per story (one at a time: attemptScratchRebuild). Leaving
+  // the page waits for it before it releases the engine (the carve holds it
+  // while it writes the scene it extends).
+  const carveRunsRef = useRef<Map<string, Promise<'deferred' | void>>>(new Map());
+
   // ---- Scratch extraction: unbound writing past the ~200-char content floor
   // goes through the BRAINDUMP lane (screenplay mode) — the one context where
   // extraction decides structure. It mints however many scenes the pages
   // contain (plus cast/facts/knowledge), stamps source spans, and the view
   // then rebuilds the document with the text bound to the minted scenes.
-  const attemptScratchRebuild = useCallback(async () => {
+  // 'deferred' = the generation landed but the carve waits for the cowork
+  // (carveVerdict); the poll tries again without spending an attempt.
+  const carveScratch = useCallback(async (): Promise<'deferred' | void> => {
     const a = authRef.current;
     const enq = scratchEnqueuedRef.current;
-    if (!a || !storyId || !enq) return;
-    // Cowork lock: the document follows the file and holds no scratch, so a
-    // carve here would read "prefix mismatch" and drop the generation. It
-    // waits (marker and guard kept) and resumes once editing unlocks.
-    if (coworkReadOnlyRef.current) return;
+    // The page left (or switched story): no carve starts — the next load
+    // finishes it (the in-flight marker stays) or keeps every block.
+    const alive = (): boolean => !!storyId && liveStoryRef.current === storyId;
+    if (!a || !storyId || !enq || !alive()) return;
+    // Once its own writes began, a carve whose page left finishes them (half a
+    // carve shows the text in two places) unless a newer page of the story
+    // opened: they would go over what that one saved. The next load completes it.
+    const mayWrite = newestPageRef.current;
     // A degraded walk must never drive the carve: the prefix-compare would
     // read truncation as "writer edited the snapshot" and wrongly retire
     // minted cards. Retry later / at next load instead.
     const { collected, degraded } = reliableCollect();
     if (degraded) return;
-    const { scratchBlocks } = collected;
+    let { scratchBlocks } = collected;
+    // The carve gives up after it froze the pages: they take typing again,
+    // the saves resume and the engine stops waiting for it.
+    const resume = (): void => {
+      if (!alive()) return; // the page left: the unmount belt releases the engine
+      carvingRef.current = false;
+      setPagesEditable(true);
+      carveHoldRef.current = false;
+      syncCoworkPending();
+    };
     try {
       const [res, bds] = await Promise.all([
         listProjectEntities({ projectId: storyId }, a.token),
         listBraindumps({ projectId: storyId }, a.token).catch(() => ({ projectId: storyId, braindumps: [] })),
       ]);
+      if (!alive()) return;
       const bd = bds.braindumps.find((b) => b.braindumpId === enq.braindumpId);
       const minted = res.entities.filter(
         (e: ProjectEntity) => e.type === 'event' && !e.deleted_at && String(e.src_braindump ?? '') === enq.braindumpId,
@@ -2093,10 +2194,10 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
       // PREFIX of the live scratch, carve them and keep the remainder as the
       // next delta — out-typing no longer retires anything.
       const pref = enq.blocks;
-      const prefixIntact =
-        pref.length <= scratchBlocks.length &&
-        pref.every((p, i) => scratchBlocks[i].b === p.b && scratchBlocks[i].h === p.h);
-      if (!prefixIntact) {
+      const prefixIntactIn = (blocks: typeof scratchBlocks): boolean =>
+        pref.length <= blocks.length &&
+        pref.every((p, i) => blocks[i].b === p.b && blocks[i].h === p.h);
+      if (!prefixIntactIn(scratchBlocks)) {
         // KEEP-BIAS (Ben's law, 2026-07-08): the pipeline never deletes.
         // A broken prefix means EITHER the writer edited inside the snapshot
         // OR this generation was already settled elsewhere (a reconciliation
@@ -2112,10 +2213,63 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
         clearInflight();
         return;
       }
+      const k = bd?.continuationBlocks ?? 0;
+      // COWORK (lib/fdxSync writes scene pages too). Hold its page writes
+      // first, then wait if a cowork dialog is open (the reload would unmount
+      // it), if the engine wrote pages this document does not show yet (the
+      // rebuild comes first, and the load completes the carve against the new
+      // text), or if it wrote the scene the continuation extends after that
+      // region was read (merging onto the old baseline would put the old text
+      // back over Final Draft's).
+      carveHoldRef.current = true;
+      syncCoworkPending();
+      const tail = k > 0 ? enq.tailSceneId : null;
+      const verdict = carveVerdict({
+        dialogOpen: coworkDialogOpenRef.current,
+        coworkWrotePages: coworkWrotePagesRef.current,
+        tailWrittenByCowork: !!tail && fdxCoworkWroteSince(storyId, tail, saveTrackerRef.current.regionBaseAt(tail)),
+      });
+      if (verdict === 'wait') {
+        carveHoldRef.current = false;
+        syncCoworkPending();
+        console.info('[freeform-script] carve waits for the cowork (dialog open or pages to rebuild)', { braindumpId: enq.braindumpId });
+        return 'deferred';
+      }
       // Carve persistence begins: freeze saves and kill any queued debounce —
-      // a save walking the pre-reload document would resurrect stale scratch.
-      carvingRef.current = true;
+      // a save walking the pre-reload document would resurrect stale scratch —
+      // and freeze the pages (setPagesEditable). Then everything typed so far
+      // reaches the server FIRST, the reload below rebuilds from it: a save
+      // still in flight settles, and one more save (armed, dirty, failed, or
+      // typed while the lists above were read) writes what is on screen now.
+      // It failing: no carve now, nothing on screen is lost.
+      carvingRef.current = 'flush';
+      setPagesEditable(false);
       if (saveTimerRef.current) { window.clearTimeout(saveTimerRef.current); saveTimerRef.current = null; }
+      await Promise.allSettled([...savesInFlightRef.current]);
+      if (!(await runSave({ carve: true })) || !alive()) {
+        resume();
+        return;
+      }
+      // Everything below comes from the document as it is NOW (frozen): the
+      // walk before the lists missed what was typed while they were read, and
+      // writing its remainder put the old scratch back over the flushed one.
+      const live = reliableCollect();
+      if (live.degraded) { resume(); return; }
+      scratchBlocks = live.collected.scratchBlocks;
+      if (!prefixIntactIn(scratchBlocks)) {
+        console.warn('[freeform-script] generation prefix changed while the carve read the lists; releasing guard, keeping everything', {
+          braindumpId: enq.braindumpId,
+        });
+        scratchEnqueuedRef.current = null;
+        clearInflight();
+        resume();
+        return;
+      }
+      carvingRef.current = 'write';
+      // This document's, as in runSaveOnce: these writes may finish with another
+      // story's document up (its next save would take this scene for a deleted one).
+      const baseline = baselineRef.current;
+      const settledRegions = settledRef.current.byRegion;
       // Continuation append (§2c): the generation's opening blocks extend the
       // scene the tail followed. Persist the merged scene html and dirty it —
       // the scene-pages lane extracts the appended facts with FULL scene
@@ -2123,23 +2277,35 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
       // NOTE: html/text come from the LIVE scratch blocks, not the snapshot —
       // a marker restored from localStorage carries only {b,h,l}, and the
       // intact prefix guarantees identical content at the same indices.
-      const k = bd?.continuationBlocks ?? 0;
       if (k > 0 && enq.tailSceneId) {
         const contHtml = stripSceneTags(scratchBlocks.slice(0, k).map((x) => x.html).join(''));
-        if (textAlreadyBound(contHtml, baselineRef.current.values())) {
+        if (textAlreadyBound(contHtml, baseline.values())) {
           console.warn('[freeform-script] continuation already bound; skipping merge');
         } else {
-        const merged = (baselineRef.current.get(enq.tailSceneId) ?? '') + contHtml;
+        const tailBase = baseline.get(enq.tailSceneId) ?? '';
+        const merged = tailBase + contHtml;
+        // read before the write: the page may be gone (no document) after it
+        const sceneText =
+          (collectRegionTexts().get(enq.tailSceneId) ?? '') + '\n' + scratchBlocks.slice(0, k).map((x) => x.t).join('\n');
+        const writeAt = Date.now();
         await saveSceneText({ projectId: storyId, eventId: enq.tailSceneId, html: merged }, a.token);
-        baselineRef.current.set(enq.tailSceneId, merged);
+        baseline.set(enq.tailSceneId, merged);
+        // A cowork write to this scene that landed while this one was in
+        // flight (a round already past the hold): the engine's base goes back
+        // to the region the merge came from, so its next round sees a conflict
+        // instead of either text vanishing (same rule as runSave).
+        if (fdxCoworkWroteSince(storyId, enq.tailSceneId, saveTrackerRef.current.regionBaseAt(enq.tailSceneId))) {
+          void rebaseFdxCardToScript(storyId, enq.tailSceneId, tailBase);
+        }
+        if (baselineRef.current === baseline) saveTrackerRef.current.regionSaved(enq.tailSceneId, writeAt);
         // FIL-520: the appended blocks are BOUND now (settled = bound by a
         // carve). Register them in the scene's settled snapshot immediately
         // so no walk between here and the remount re-routes them to scratch.
         {
-          let reg = settledRef.current.byRegion.get(enq.tailSceneId);
+          let reg = settledRegions.get(enq.tailSceneId);
           if (!reg) {
             reg = { ids: new Set(), hashes: new Set(), count: 0 };
-            settledRef.current.byRegion.set(enq.tailSceneId, reg);
+            settledRegions.set(enq.tailSceneId, reg);
           }
           for (const x of scratchBlocks.slice(0, k)) {
             if (x.b) reg.ids.add(x.b);
@@ -2147,8 +2313,6 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
             if (t) reg.hashes.add(strHash(t));
           }
         }
-        const sceneText =
-          (collectRegionTexts().get(enq.tailSceneId) ?? '') + '\n' + scratchBlocks.slice(0, k).map((x) => x.t).join('\n');
         trackSceneExtraction();
         if (storyId) pulseExtractionGlobal(storyId);
         enqueueSceneExtraction(
@@ -2162,13 +2326,14 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
       // paragraphs (line types, block ids) — never importedTextToHtml's
       // rederived guesses (live bug 2026-07-07: manual character/dialogue
       // assignments flattened to action after a carve).
+      if (!mayWrite()) return;
       if (minted.length) {
         // Duplicate net: if an existing bound scene already carries this
         // exact text, the mint is a double-run artifact (enqueue retry,
         // remount amnesia) — trash it instead of binding a twin.
         const stripped = (h: string) => strHash(normText(h.replace(/<[^>]+>/g, ' ')));
         const existingNorm = new Set<string>();
-        for (const html of baselineRef.current.values()) if (html) existingNorm.add(stripped(html));
+        for (const html of baseline.values()) if (html) existingNorm.add(stripped(html));
         const carvedBlocks = scratchBlocks.slice(0, pref.length);
         const htmlByScene = assignBlocksToScenes(
           carvedBlocks.map((x) => x.t),
@@ -2177,6 +2342,7 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
           validSpansOf(minted),
         );
         for (const [evId, html] of htmlByScene) {
+          if (!mayWrite()) return;
           if (existingNorm.has(stripped(html))) {
             // KEEP-BIAS: a twin mint stays on the board (unbound, visible,
             // one click to trash) — the pipeline never deletes.
@@ -2204,16 +2370,41 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
       }
       // Scratch keeps ONLY the remainder (typed after the snapshot): it is
       // the next delta. The reload rebinds carved text to its scenes.
+      if (!mayWrite()) return;
       const remainderHtml = scratchBlocks.slice(pref.length).map((x) => x.html).join('');
       await saveSceneText({ projectId: storyId, eventId: SCRATCH, html: remainderHtml }, a.token);
+      if (!alive()) { // finished after the page left: nothing here to rebuild
+        if (mayWrite()) clearInflight();
+        return;
+      }
       scratchBaselineRef.current = remainderHtml;
       scratchEnqueuedRef.current = null;
       clearInflight();
-      setReloadTick((t) => t + 1);
+      carveHoldRef.current = false;
+      syncCoworkPending();
+      // A cowork dialog opened during the carve: the reload waits for it to
+      // close (onCoworkDialogChange); saves and pages stay frozen meanwhile.
+      if (coworkDialogOpenRef.current) carveReloadPendingRef.current = true;
+      else setReloadTick((t) => t + 1);
     } catch {
-      carvingRef.current = false; // carve aborted: saves resume, later timer retries
+      resume(); // carve aborted: saves resume, later timer retries
     }
-  }, [storyId, reliableCollect, collectRegionTexts, clearInflight, trackSceneExtraction]);
+  }, [storyId, reliableCollect, collectRegionTexts, clearInflight, trackSceneExtraction, runSave, syncCoworkPending, setPagesEditable]);
+  // ONE carve at a time: the Sync button, a hidden tab and the idle timers all
+  // ask for one while the poll's runs. A second froze the document the first had
+  // already replaced, wrote its whole scratch over the remainder, and gave the
+  // frozen pages back when its lists failed. Whoever asks gets the one running.
+  const attemptScratchRebuild = useCallback((): Promise<'deferred' | void> => {
+    const key = storyId ?? '';
+    const runs = carveRunsRef.current;
+    const running = runs.get(key);
+    if (running) return running;
+    const run = carveScratch();
+    runs.set(key, run);
+    const done = (): void => { if (runs.get(key) === run) runs.delete(key); };
+    run.then(done, done);
+    return run;
+  }, [storyId, carveScratch]);
 
   // Carve polling: keeps checking for the in-flight generation until it
   // lands (extractions can run past the old fixed 30/60s checks). After ~5
@@ -2221,17 +2412,20 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
   // the next settle may retry.
   const scratchPollRef = useRef<number | null>(null);
   const pollCarve = useCallback(async (attempt = 0) => {
+    // A timer that outlived the page: the in-flight marker stays for the next load.
+    if (!storyId || liveStoryRef.current !== storyId) return;
     if (!scratchEnqueuedRef.current) { clearInflight(); return; }
-    if (coworkReadOnlyRef.current) {
-      // Paused by the cowork lock (see attemptScratchRebuild): keep checking
-      // without spending attempts, so the guard is not released meanwhile.
+    const outcome = await attemptScratchRebuild();
+    if (liveStoryRef.current !== storyId) return; // left while it ran: no new timer
+    const still = scratchEnqueuedRef.current;
+    if (!still) { clearInflight(); return; }
+    // A carve waiting for the cowork (the generation DID land) spends no
+    // attempt: giving up on it would let the same text extract twice.
+    if (outcome === 'deferred') {
       if (scratchPollRef.current) window.clearTimeout(scratchPollRef.current);
       scratchPollRef.current = window.setTimeout(() => { void pollCarve(attempt); }, 15000);
       return;
     }
-    await attemptScratchRebuild();
-    const still = scratchEnqueuedRef.current;
-    if (!still) { clearInflight(); return; }
     if (attempt >= 12) {
       console.warn('[freeform-script] scratch generation never landed; releasing guard', { braindumpId: still.braindumpId });
       extractedScratchHashesRef.current.delete(still.hash);
@@ -2241,7 +2435,10 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
     }
     if (scratchPollRef.current) window.clearTimeout(scratchPollRef.current);
     scratchPollRef.current = window.setTimeout(() => { void pollCarve(attempt + 1); }, attempt < 4 ? 15000 : 30000);
-  }, [attemptScratchRebuild, clearInflight]);
+  }, [storyId, attemptScratchRebuild, clearInflight]);
+  useEffect(() => () => {
+    if (scratchPollRef.current) { window.clearTimeout(scratchPollRef.current); scratchPollRef.current = null; }
+  }, [storyId]);
   const pollCarveRef = useRef(pollCarve);
   pollCarveRef.current = pollCarve;
 
@@ -2445,7 +2642,6 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
   }, [storyId, collectRegionTexts, collectRegions, reliableCollect, refreshTitles, fireScratch, trackSceneExtraction]);
 
   const scheduleExtractCheck = useCallback((eventId: string) => {
-    if (coworkReadOnlyRef.current) return; // cowork lock: the .fdx is the source
     // Manual-only preference: no auto trigger ever schedules. Sync, the
     // highlight-extract, and the peer's stale-gate are the update paths —
     // safe because staleness is backend truth (design doc §3).
@@ -3423,23 +3619,11 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
     setProxyCard(null);
     setSeqCardIdx(null);
   }, []);
-  // Cowork lock: the file decides which scenes the screenplay has, so a new
-  // scene is written in the file, not declared here.
   const openSceneNamer = useCallback((seqId: string, top: number) => {
-    if (coworkReadOnlyRef.current) return;
     clearHoverCards();
     setPendingScene({ seqId, afterEventId: null, title: '', description: '', top, step: 'name', fixed: true });
   }, [clearHoverCards]);
-  // A scene form or the placing wall left open across "Back to read-only"
-  // closes with the lock (the confirm paths below refuse too).
-  useEffect(() => {
-    if (!coworkLock.readOnly) return;
-    setPendingScene(null);
-    setPlacingScene(null);
-    setWallOpen(false);
-  }, [coworkLock.readOnly]);
   const openScenePlacer = useCallback((top: number) => {
-    if (coworkReadOnlyRef.current) return;
     clearHoverCards();
     setPendingScene({ seqId: null, afterEventId: null, title: '', description: '', top, step: 'name', fixed: false });
   }, [clearHoverCards]);
@@ -3452,7 +3636,6 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
     const a = authRef.current;
     const base = pendingScene;
     if (!a || !storyId || !base) return;
-    if (coworkReadOnlyRef.current) return; // cowork lock: the file decides the scenes
     const pend: PendingScene = slot ? { ...base, seqId: slot.seqId, afterEventId: slot.after } : base;
     const t = pend.title.trim();
     if (!t) return;
@@ -3550,7 +3733,6 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
     const a = authRef.current;
     const pend = pendingScene;
     if (!a || !storyId || !pend) return;
-    if (coworkReadOnlyRef.current) return; // cowork lock: the file decides the scenes
     const t = pend.title.trim() || 'Untitled scene';
     setConfirmBusy(true);
     try {
@@ -3582,7 +3764,6 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
     const card = placingScene;
     setWallOpen(false);
     if (!a || !storyId || !card) return;
-    if (coworkReadOnlyRef.current) return; // cowork lock: the file decides the scenes
     try {
       await placeStagedCard(
         {
@@ -3656,22 +3837,86 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
   }, []);
 
   const scheduleSave = useCallback(() => {
-    if (coworkReadOnlyRef.current) return; // cowork lock
+    saveTrackerRef.current.edited();
     setSaveState('dirty');
     if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
-    saveTimerRef.current = window.setTimeout(() => { void runSave(); }, 3000);
+    saveTimerRef.current = window.setTimeout(() => { saveTimerRef.current = null; void runSave(); }, 3000);
   }, [runSave]);
+
+  // Review & send compares the SERVER's pages: the edit typed in the last 3 s
+  // must reach the server first, or the review misses it and the send is then
+  // refused ("Something changed while you were reviewing").
+  const flushScriptSave = useCallback(async () => {
+    // Mid-carve the saves are frozen (the carve flushed what was armed before
+    // it froze them): killing a timer here would leave 'dirty' with nothing armed.
+    if (carvingRef.current) return;
+    if (saveTimerRef.current) { window.clearTimeout(saveTimerRef.current); saveTimerRef.current = null; }
+    await runSave();
+  }, [runSave]);
+  coworkHolderRef.current.flush = flushScriptSave;
+
+  // ---- The cowork writes pages too (lib/fdxSync) -----------------------------
+  // The screenplay stays editable while a Final Draft or Fountain file coworks
+  // the story, so the engine writes scene pages next to this editor: a file
+  // save lands on a card whose text did not change here (its 3-way never
+  // applies over text changed here), and "Use Final Draft's" replaces the text
+  // here on purpose. This document was built before that write, so it is
+  // rebuilt from the server once nothing typed here is waiting to save.
+  // Otherwise it would keep showing, and on the next edit save again, the text
+  // the file replaced, which would then go back to the file as a change to send.
+  const reloadAfterCoworkWrite = useCallback(() => {
+    // a carve reloads on its own (already reloading: what it read may be older)
+    if (!coworkWrotePagesRef.current || (carvingRef.current && carvingRef.current !== 'reload')) return;
+    // A cowork dialog is open in the bar: the rebuild would unmount it (it
+    // runs when the dialog closes). The modal keeps the writer out of the pages.
+    if (coworkDialogOpenRef.current) return;
+    const st = saveStateRef.current;
+    if (st === 'dirty' || st === 'saving' || st === 'error') return; // typed text saves first
+    if (saveTimerRef.current) return; // a debounced save is still armed
+    coworkWrotePagesRef.current = false;
+    setReloadTick((t) => t + 1);
+  }, []);
+  // The cowork engine holds its page writes while text typed here is waiting
+  // to save (or saving), and while a carve writes: that text lands first and
+  // its 3-way decides with it (syncCoworkPending). The release when the page
+  // goes away waits for the last save (the unmount belt below).
+  useEffect(() => {
+    syncCoworkPending();
+  }, [saveState, syncCoworkPending]);
+  const onCoworkDialogChange = useCallback((open: boolean) => {
+    coworkDialogOpenRef.current = open;
+    if (open) return;
+    if (carveReloadPendingRef.current) {
+      // the carve that finished under the dialog rebuilds the page now
+      carveReloadPendingRef.current = false;
+      setReloadTick((t) => t + 1);
+      return;
+    }
+    reloadAfterCoworkWrite();
+  }, [reloadAfterCoworkWrite]);
+  useEffect(() => {
+    if (!storyId) return;
+    const onCoworkSynced = (e: Event) => {
+      const d = (e as CustomEvent<{ storyId?: string; summary?: { saved?: number }; resolvedConflict?: { choice?: string }; resolved?: unknown }>).detail;
+      if (!d || d.storyId !== storyId) return;
+      // A round that saved pages, "Use Final Draft's", Keep/Trash on a scene
+      // the file lost. Not the echo of a send: it moves no pages.
+      const wrote = (d.summary?.saved ?? 0) > 0 || d.resolvedConflict?.choice === 'file' || !!d.resolved;
+      if (!wrote) return;
+      coworkWrotePagesRef.current = true;
+      reloadAfterCoworkWrite();
+    };
+    window.addEventListener('ff-fdx-synced', onCoworkSynced);
+    return () => window.removeEventListener('ff-fdx-synced', onCoworkSynced);
+  }, [storyId, reloadAfterCoworkWrite]);
+  // The save that was in the way landed: the rebuild that waited runs now.
+  useEffect(() => {
+    if (saveState === 'saved' || saveState === 'idle') reloadAfterCoworkWrite();
+  }, [saveState, reloadAfterCoworkWrite]);
 
   // Editor-ready: hook the update stream for the debounced save (the same
   // posture Scripts.tsx takes).
   const attachedRef = useRef<Editor | null>(null);
-  // Cowork lock → every page editor (TipTap setEditable). Pages mounted later
-  // get it in handleEditorReady.
-  useEffect(() => {
-    const editors = [...(getAllEditorsRef.current?.() ?? [])];
-    if (attachedRef.current && !editors.includes(attachedRef.current)) editors.push(attachedRef.current);
-    for (const ed of editors) { if (!ed.isDestroyed) ed.setEditable(!coworkLock.readOnly); }
-  }, [coworkLock.readOnly]);
   const selTimerRef = useRef<number | null>(null);
   // IDLE SETTLE (Ben, 2026-09-11: "it seems to only work if I jump to the
   // board"). Every carve trigger was an EXIT: a scene change, a blur, Sync.
@@ -3686,7 +3931,6 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
   const handleEditorReady = useCallback((editor: Editor) => {
     if (attachedRef.current === editor) return;
     attachedRef.current = editor;
-    editor.setEditable(!coworkReadOnlyRef.current); // cowork lock
     editor.on('update', () => {
       scheduleSave();
       if (tailIdleRef.current) window.clearTimeout(tailIdleRef.current);
@@ -3765,15 +4009,30 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
     return () => window.clearInterval(t);
   }, []);
 
-  // Tab-hide / unmount belts.
+  // Tab-hide / unmount belts. Leaving the page (or the story) saves what is
+  // typed, and only THEN lets the cowork engine run the rounds it held for this
+  // story: released first, a held round raced this last save and one side's
+  // text was overwritten without a copy (lib/scriptCoworkSave). That save goes
+  // out AT ONCE, never after the ones still running: a late answer would send
+  // this document over what the script, open again, saved since. Only the
+  // release waits for them and for a carve (it holds the engine while it
+  // writes); after the page is gone none of them touches the hold again.
   useEffect(() => {
     const onHide = () => { if (document.visibilityState === 'hidden') void runSave(); };
     document.addEventListener('visibilitychange', onHide);
+    const carves = carveRunsRef.current; // the same Sets for the page's whole life
+    const saves = savesInFlightRef.current;
+    const holder = coworkHolderRef.current;
     return () => {
       document.removeEventListener('visibilitychange', onHide);
-      void runSave();
+      if (saveTimerRef.current) { window.clearTimeout(saveTimerRef.current); saveTimerRef.current = null; }
+      void runSave({ leaving: true }); // joins `saves`
+      const running = [...saves, ...carves.values()];
+      void releaseAfterFinalSave(() => Promise.allSettled(running), () => {
+        if (storyId) setFdxScriptPending(storyId, false, holder);
+      });
     };
-  }, [runSave]);
+  }, [runSave, storyId]);
 
   // Minimal storyData for the editor's AI hooks: freeform has no S1-S9
   // outline; the panels degrade gracefully or get their own lane later (the
@@ -3784,7 +4043,8 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
   );
 
   const statusLabel =
-    saveState === 'dirty' ? 'Unsaved changes'
+    placing ? 'Placing your new scenes… (typing is paused)'
+    : saveState === 'dirty' ? 'Unsaved changes'
     : saveState === 'saving' ? 'Saving…'
     : saveState === 'saved' ? 'Saved'
     : saveState === 'error' ? 'Save failed — copy your text'
@@ -3921,11 +4181,11 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
             dot and the peer group's active half, not in five competing colors. */}
         <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
           {statusLabel && (
-            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 11.5, fontWeight: 500, color: saveState === 'error' ? '#f87171' : 'var(--tb-mut)', paddingRight: 2, whiteSpace: 'nowrap' }}>
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 11.5, fontWeight: 500, color: !placing && saveState === 'error' ? '#f87171' : 'var(--tb-mut)', paddingRight: 2, whiteSpace: 'nowrap' }}>
               <span style={{
                 width: 6, height: 6, borderRadius: '50%', flexShrink: 0,
-                background: saveState === 'error' ? '#f87171' : saveState === 'saved' ? '#4ade80' : saveState === 'saving' ? '#eab308' : (theme === 'dark' ? '#5a5a63' : '#b5ad9d'),
-                animation: saveState === 'saving' ? 'ffblink 1.1s ease-in-out infinite' : 'none',
+                background: placing ? '#eab308' : saveState === 'error' ? '#f87171' : saveState === 'saved' ? '#4ade80' : saveState === 'saving' ? '#eab308' : (theme === 'dark' ? '#5a5a63' : '#b5ad9d'),
+                animation: placing || saveState === 'saving' ? 'ffblink 1.1s ease-in-out infinite' : 'none',
               }} />
               {statusLabel}
             </span>
@@ -4400,7 +4660,6 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
                         }}
                       >
                         {sc.title}
-                        {sc.note ? <span style={{ marginLeft: 6, fontSize: 11, opacity: 0.6, fontStyle: 'italic' }}>· {sc.note}</span> : null}
                       </span>
 
                       {/* The peer's note COUNT, and nothing else: a bare
@@ -4465,9 +4724,7 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
                 position is chosen. Extraction never invents structure. */}
             <div style={{ padding: '8px 14px' }}>
               <HoverTip
-                text={coworkLock.readOnly
-                  ? "While the cowork is on, the file decides the scenes: write the new scene in the file; it joins the screenplay after the next sync."
-                  : "Name a scene and say what happens in it, then drop it where it goes in the story. Both fields are optional, and nothing is created until you place it."}
+                text="Name a scene and say what happens in it, then drop it where it goes in the story. Both fields are optional, and nothing is created until you place it."
                 placement="top"
                 accent="#ff8c42"
                 width={240}
@@ -4476,10 +4733,8 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
               <button
                 data-tour="script-new-scene"
                 onClick={(e) => openScenePlacer((e.currentTarget as HTMLElement).getBoundingClientRect().top - 40)}
-                disabled={coworkLock.readOnly}
                 style={{
-                  width: '100%', padding: '5px 9px', borderRadius: 6, cursor: coworkLock.readOnly ? 'default' : 'pointer',
-                  opacity: coworkLock.readOnly ? 0.5 : 1,
+                  width: '100%', padding: '5px 9px', borderRadius: 6, cursor: 'pointer',
                   fontSize: 12, fontWeight: 700, fontFamily: 'system-ui, sans-serif',
                   border: `1px dashed ${theme === 'dark' ? '#3a3a42' : '#d8cfc0'}`,
                   background: 'transparent',
@@ -4501,21 +4756,16 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
         )}
         </div></div>
 
-        {/* The page column: the cowork lock bar (when a .fdx coworks this
-            story) ABOVE the editor, full width. A column, not a row item: as a
-            direct child of the body row the bar became a third column beside
-            the editor (1.3.5/1.3.6). The review panel's margin lives here so
-            the bar and the pages both clear it. */}
+        {/* The page column: the cowork bar (when a .fdx or .fountain coworks
+            this story) ABOVE the editor, full width. A column, not a row item:
+            as a direct child of the body row the bar became a third column
+            beside the editor (1.3.5/1.3.6). The review panel's margin lives
+            here so the bar and the pages both clear it. */}
         <div style={{ flex: 1, minHeight: 0, minWidth: 0, display: 'flex', flexDirection: 'column', marginRight: reviewOpen && !isFullscreen ? 484 : 0, transition: 'margin-right 240ms cubic-bezier(0.32,0.72,0,1)' }}>
-        {/* COWORK LOCK: while a .fdx coworks this story the script is read-only
-            here (the file is the source of truth); editing can be unlocked,
-            with the conflict warning. */}
-        {coworkLock.coworkFile ? <FdxCoworkLockBar lock={lockForBar} theme={theme} /> : null}
-        {coworkLock.coworkFile && !coworkLock.readOnly && relockNote ? (
-          <div role="alert" style={{ flexShrink: 0, padding: '6px 18px', fontSize: 12.5, fontFamily: 'system-ui, sans-serif', color: theme === 'dark' ? '#f87171' : '#b91c1c' }}>
-            {relockNote}
-          </div>
-        ) : null}
+        {/* THE COWORK BAR: the screenplay stays editable while a file coworks
+            the story; what differs from the file is sent to it from here
+            (Review & send…), with the file's conflicts, Undo and Backups. */}
+        <CoworkBar storyId={storyId} auth={auth} theme={theme} beforeReview={flushScriptSave} onDialogChange={onCoworkDialogChange} />
 
         {/* THE screenwriting editor, lifted whole. ff-script-host scopes
             freeform-only overrides: the outline's scene-id badge (::after on
@@ -4712,7 +4962,7 @@ export default function FreeformScript({ embedded }: { embedded?: { sceneId: str
             onThemeToggle={embedded ? undefined : () => setTheme((t) => { const next = t === 'dark' ? 'light' : 'dark'; try { localStorage.setItem(THEME_STORE_KEY, next); } catch { /* this session only */ } return next; })}
             isGenerating={false}
             isFullscreen={isFullscreen}
-            focusMode={isFullscreen || coworkLock.readOnly}
+            focusMode={isFullscreen}
             hideSaveButton
             onFullscreen={embedded ? undefined : () => setIsFullscreen(true)}
             onMinimize={() => setIsFullscreen(false)}

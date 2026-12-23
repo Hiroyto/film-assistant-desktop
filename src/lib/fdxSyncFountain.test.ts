@@ -83,7 +83,7 @@ describe('abrir um .fountain no cowork', () => {
     expect(getFdxSyncSnapshot().pending).toMatchObject({ count: 5 });
     const st = JSON.parse(localStorage.getItem(storeKeyFor('s1')) ?? 'null');
     expect(st).toMatchObject({ filePath: 'C:/scripts/tide.fountain', fileName: 'tide.fountain', connected: true });
-    expect(fdxCoworkFileFor('s1')).toBe('tide.fountain'); // a trava do editor de roteiro vê o .fountain
+    expect(fdxCoworkFileFor('s1')).toBe('tide.fountain'); // a barra do cowork no editor de roteiro vê o .fountain
   });
 
   it('reabrir o app: reconecta ao mesmo .fountain sem diálogo', async () => {

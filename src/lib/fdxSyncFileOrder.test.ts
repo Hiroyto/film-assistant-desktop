@@ -1,37 +1,33 @@
 /* eslint-disable import/first -- jest.mock precisa vir antes dos imports */
-// A trava do cowork faz o ARQUIVO ser o roteiro: a ordem do roteiro do app
-// vem do mapa do motor (scriptOrderOf / fdxScriptOrderFor), e um card apagado
-// no board não manda a cena de novo para a IA (antes: card duplicado a cada
-// Trash). Destravar ("Enable editing…") devolve o comportamento antigo.
+// A ordem do ARQUIVO no mapa do motor (scriptOrderOf: o idx de cada cena, que
+// a lista de envio segue). Sem a trava (fase 1 do "Send to Final Draft"): o
+// roteiro do app é editável e segue o board. Um card apagado no board não manda
+// a cena de novo para a IA (antes: card duplicado a cada Trash).
 // Motor real; o cliente do shell, a API e a auth são mockados. `craco test`.
 jest.mock('./fdxClient', () => ({ openFdx: jest.fn(), watchFdx: jest.fn(), closeFdx: jest.fn(), onFdxChanged: jest.fn() }));
 jest.mock('./freeformApi', () => ({
   listProjectEntities: jest.fn(), enqueueExtractionJob: jest.fn(), saveSceneText: jest.fn(), enqueueSceneExtraction: jest.fn(),
-  updateCardName: jest.fn(), deleteCard: jest.fn(), ackSceneCleared: jest.fn(),
+  updateCardName: jest.fn(), deleteCard: jest.fn(), ackSceneCleared: jest.fn(), listSceneTexts: jest.fn(), getSceneText: jest.fn(),
 }));
 jest.mock('./storySession', () => ({ pulseExtractionGlobal: jest.fn() }));
 jest.mock('aws-amplify/auth', () => ({ fetchAuthSession: jest.fn(async () => ({})) }));
 
 import { closeFdx, onFdxChanged, openFdx, watchFdx } from './fdxClient';
-import { enqueueExtractionJob, enqueueSceneExtraction, listProjectEntities, saveSceneText } from './freeformApi';
+import { enqueueExtractionJob, enqueueSceneExtraction, getSceneText, listProjectEntities, listSceneTexts, saveSceneText } from './freeformApi';
 import {
   __resetFdxSyncForTests,
   bindFdxSync,
   emptyStore,
-  fdxCoworkLockedFor,
-  fdxEditUnlocked,
   fdxFilePagesFor,
-  fdxScriptOrderFor,
   getFdxSyncSnapshot,
   normHeading,
   scenesToPages,
   scriptOrderOf,
-  setFdxEditUnlocked,
   storeKeyFor,
-  subscribeFdxSync,
   type FdxSceneRecord,
   type FdxSyncStore,
 } from './fdxSync';
+import * as engine from './fdxSync';
 
 const AUTH = { userId: 'u1', token: 't' };
 const tick = (): Promise<void> => new Promise((r) => setTimeout(r, 30));
@@ -45,6 +41,8 @@ const rec = (id: string, eventId: string, s: FdxScene, over: Partial<FdxSceneRec
   id, eventId, number: s.number, heading: s.heading, headingNorm: normHeading(s.heading), bodyHash: '', lastSeenAt: '', ...over,
 });
 const persisted = (storyId: string): any => JSON.parse(localStorage.getItem(storeKeyFor(storyId)) ?? 'null');
+/** A ordem do arquivo no mapa gravado da story. */
+const fileOrder = (storyId: string): string[] => scriptOrderOf(persisted(storyId));
 
 const S1 = scene('1', 'INT. KITCHEN - DAY', 'Ana cooks.');
 const S2 = scene('2', 'EXT. STREET - NIGHT', 'Ana runs.');
@@ -77,6 +75,9 @@ beforeEach(() => {
   (enqueueExtractionJob as jest.Mock).mockReset().mockResolvedValue(undefined);
   (saveSceneText as jest.Mock).mockReset().mockResolvedValue(undefined);
   (enqueueSceneExtraction as jest.Mock).mockReset().mockResolvedValue(undefined);
+  // Páginas do app (lane 1 em 3 vias): nenhuma salva = o arquivo aplica, como antes.
+  (listSceneTexts as jest.Mock).mockReset().mockResolvedValue({ projectId: 's1', sceneTexts: [] });
+  (getSceneText as jest.Mock).mockReset().mockResolvedValue({ kind: 'empty' }); // relida do card antes de gravar
 });
 afterAll(() => __resetFdxSyncForTests());
 
@@ -103,25 +104,12 @@ describe('scriptOrderOf (puro): a ordem do roteiro segundo o arquivo', () => {
   });
 });
 
-describe('a trava do cowork no motor', () => {
-  it('fdxScriptOrderFor: com a trava, a ordem do arquivo; destravado ou sem cowork, null (siga o board)', () => {
-    seedSynced();
-    expect(fdxCoworkLockedFor('s1')).toBe(true);
-    expect(fdxScriptOrderFor('s1')).toEqual(['e1', 'e2', 'e3']);
-    setFdxEditUnlocked('s1', true);
-    expect(fdxEditUnlocked('s1')).toBe(true);
-    expect(fdxScriptOrderFor('s1')).toBeNull();
-    expect(fdxScriptOrderFor('s2')).toBeNull(); // story sem cowork
-  });
-
-  it('destravar/travar avisa os assinantes (as telas da trava se recalculam juntas)', () => {
-    const fn = jest.fn();
-    const off = subscribeFdxSync(fn);
-    setFdxEditUnlocked('s1', true);
-    setFdxEditUnlocked('s1', false);
-    off();
-    expect(fn).toHaveBeenCalledTimes(2);
-    expect(fdxEditUnlocked('s1')).toBe(false);
+describe('a ordem do arquivo e o Trash no motor (sem trava)', () => {
+  it('a trava saiu do motor: nada de destravar, nem ordem de roteiro forçada pelo arquivo', () => {
+    const api = engine as unknown as Record<string, unknown>;
+    for (const gone of ['fdxEditUnlocked', 'setFdxEditUnlocked', 'fdxCoworkLockedFor', 'fdxScriptOrderFor']) expect(api[gone]).toBeUndefined();
+    expect(typeof api.fdxFilePagesFor).toBe('function');
+    expect(typeof api.fdxCoworkFileFor).toBe('function');
   });
 
   it('a rodada grava o idx de cada cena: o arquivo reordenado reordena o roteiro', async () => {
@@ -131,13 +119,13 @@ describe('a trava do cowork no motor', () => {
     bindFdxSync('s1', AUTH);
     await tick();
     expect(getFdxSyncSnapshot().active).toBe(true);
-    expect(fdxScriptOrderFor('s1')).toEqual(['e3', 'e1', 'e2']);
+    expect(fileOrder('s1')).toEqual(['e3', 'e1', 'e2']);
     expect(Object.values<any>(persisted('s1').scenes).map((r) => [r.eventId, r.idx])).toEqual(
       expect.arrayContaining([['e3', 0], ['e1', 1], ['e2', 2]]),
     );
   });
 
-  it('card apagado no board com a trava: a cena fica presa ao card, NÃO volta para a IA, e o motor não grava nele', async () => {
+  it('card apagado no board: a cena fica presa ao card, NÃO volta para a IA, e o motor não grava nele', async () => {
     seedSynced();
     (listProjectEntities as jest.Mock).mockResolvedValue({
       entities: [card('e1'), card('e2', { deleted_at: '2026-12-15T11:00:00Z' }), card('e3')],
@@ -150,7 +138,7 @@ describe('a trava do cowork no motor', () => {
     expect(saveSceneText).not.toHaveBeenCalled();
     expect(enqueueSceneExtraction).not.toHaveBeenCalled();
     expect(getFdxSyncSnapshot().lastRun?.trashedKept).toBe(1);
-    expect(fdxScriptOrderFor('s1')).toEqual(['e1', 'e2', 'e3']); // e o roteiro mantém a cena, na ordem do arquivo
+    expect(fileOrder('s1')).toEqual(['e1', 'e2', 'e3']); // o mapa mantém a cena, na ordem do arquivo
     // As páginas do card apagado saem da última leitura do arquivo (com a mudança).
     const html = fdxFilePagesFor('s1', 'e2') ?? '';
     expect(html).toContain('EXT. STREET - NIGHT');
@@ -217,8 +205,8 @@ describe('a trava do cowork no motor', () => {
     remapFdxSyncCard('e2', 'eB'); // o roteirista respondeu "mesma cena": e2 → eB (o board apaga e2)
     release(undefined);
     await tick(); await tick(); await tick();
-    expect(persisted('s1').scenes.r2.eventId).toBe('eB'); // antes: voltava para e2 (preso no Trash com a trava)
-    expect(fdxScriptOrderFor('s1')).toEqual(['e1', 'eB', 'e3']);
+    expect(persisted('s1').scenes.r2.eventId).toBe('eB'); // antes: voltava para e2 (preso no Trash)
+    expect(fileOrder('s1')).toEqual(['e1', 'eB', 'e3']);
     expect(saveSceneText).toHaveBeenCalledWith(expect.objectContaining({ eventId: 'eB' }), 't'); // a rodada extra grava o sobrevivente
   });
 
@@ -237,18 +225,5 @@ describe('a trava do cowork no motor', () => {
     onChanged(payload([scene('1', 'INT. HALL - DAY', 'New.'), { ...S1, number: '2' }, { ...S2, number: '3' }, { ...S3, number: '4' }]));
     await tick();
     expect(fdxFilePagesFor('s1', 'e2')).toContain('Ana runs.'); // continua achando a cena certa
-  });
-
-  it('destravado ("Enable editing…"): o comportamento antigo — a cena do card apagado volta a ser nova e vai para a IA', async () => {
-    seedSynced();
-    sessionStorage.setItem('ff-fdx-edit-unlock-s1', '1');
-    (listProjectEntities as jest.Mock).mockResolvedValue({
-      entities: [card('e1'), card('e2', { deleted_at: '2026-12-15T11:00:00Z' }), card('e3')],
-    });
-    (watchFdx as jest.Mock).mockResolvedValue(payload([S1, S2, S3]));
-    bindFdxSync('s1', AUTH);
-    await tick();
-    expect(enqueueExtractionJob).toHaveBeenCalledTimes(1);
-    expect(getFdxSyncSnapshot().lastRun?.trashedKept).toBeUndefined();
   });
 });

@@ -50,7 +50,8 @@ import { SHARE_LINKS_ENABLED } from '../../lib/shareLinks';
 // corkboard page only, and /freeform/:id opens the Sandbox since 2026-11-14.
 import { FdxCoworkControl, startFdxCowork } from '../../components/widgets/FdxCoworkControl';
 import { useFdxSync } from '../../components/widgets/useFdxSync';
-import { fdxCoworkFileFor, fdxCoworkLockedFor, getFdxSyncSnapshot, notifyFdxJobComplete, remapFdxSyncCard } from '../../lib/fdxSync';
+import { fdxCoworkFileFor, getFdxSyncSnapshot, notifyFdxJobComplete, remapFdxSyncCard } from '../../lib/fdxSync';
+import { isFountainFile } from '../../lib/fountainCowork';
 import { isDesktop } from '../../lib/ipcClient';
 import { playPageWipe } from '../../lib/pageWipe';
 import { acquireStorySession, type StorySessionHandle } from '../../lib/storySession';
@@ -1426,7 +1427,7 @@ export default function FreeformSandbox() {
     // A coworked story's screenplay IS the cowork file: a second script
     // imported here would mint its own scenes and pages next to the file's.
     if (coworkFile) {
-      setNotice(`This story is coworking with ${coworkFile}, so its screenplay comes from that file. Stop the cowork (in its window, bottom left) to import another script.`);
+      setNotice(`This story is coworking with ${coworkFile}, so its screenplay is kept in step with that file. Stop the cowork (in its window, bottom left) to import another script.`);
       return;
     }
     setNewOpen(false); setDockOpen(false); setDraft(null); setWritingId(null);
@@ -2262,10 +2263,16 @@ export default function FreeformSandbox() {
       driftHold.current -= 1;
     }
   }, [auth, storyId, beatRes, seqName, raiseToSequence, refetch, onMove, onMoveInLine, onFocusChange]);
+  // One turn at a time per card (2026-12-14): two clicks landed two converts
+  // of the same scene in the same second.
+  const turning = useRef<Set<string>>(new Set());
   const onToSequence = useCallback(async (cardId: string) => {
     if (!auth || !storyId) return;
     const e = (dataRef.current?.entities ?? []).find((x) => x.id === cardId);
     if (!e) return;
+    if (turning.current.has(cardId)) return;
+    turning.current.add(cardId);
+    window.setTimeout(() => turning.current.delete(cardId), 8000);
     await afterCreate(cardId);
     const was = positions[cardId];
     setFocusId(null);
@@ -3299,7 +3306,7 @@ export default function FreeformSandbox() {
               accent="#db4b13"
               large
               title={coworkFile
-                ? `The screenplay comes from ${coworkFile} while the cowork is on. Stop the cowork to import another script.`
+                ? `The screenplay is kept in step with ${coworkFile} while the cowork is on. Stop the cowork to import another script.`
                 : 'Import a screenplay: PDF, Final Draft, Fade In or Fountain. The board builds itself from it.'}
             />
             {/* THE COWORK (desktop): a Final Draft or Fountain file kept in step
@@ -3317,7 +3324,10 @@ export default function FreeformSandbox() {
                 accent="#db4b13"
                 large
                 title={fdx.active
-                  ? `Coworking with ${fdx.fileName ?? 'a screenplay file'}.${storyId && fdxCoworkLockedFor(storyId) ? ' The screenplay follows the file, so rearranging cards here does not change it.' : ' Script editing is unlocked, so card order shapes the screenplay again.'} Sync now and stop live in the cowork window, bottom left.`
+                  ? isFountainFile(fdx.fileName)
+                    // .fountain: sending back comes later (FdxCoworkControl hides Review & send).
+                    ? `Coworking with ${fdx.fileName}: its saves update this board. Screenplay edits made here don't go back to a .fountain file yet — make them in your Fountain editor. Sync now and stop live in the cowork window, bottom left.`
+                    : `Coworking with ${fdx.fileName ?? 'a screenplay file'}: its saves update this board, and screenplay edits made here go back to it with Review & send. Sync now, Review & send and stop live in the cowork window, bottom left.`
                   : 'Cowork with a Final Draft (.fdx) or Fountain (.fountain) file: every save becomes a per-scene save + extraction on this board, like the script editor\'s auto-sync'}
               />
             )}

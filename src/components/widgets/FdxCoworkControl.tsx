@@ -8,15 +8,34 @@
 // (o strip do Placement Control, "Things to confirm…") aparecem aqui com as
 // mesmas linhas e as mesmas lanes de resposta do painel direito, para o
 // roteirista que está no Final Draft responder sem abrir o painel.
+//
+// No topo da janela, os CONFLITOS do motor: cards que mudaram aqui E no
+// arquivo. Nada foi sobrescrito; o roteirista escolhe a versão do arquivo
+// (a daqui vai para o histórico) ou fica com a sua (resolveFdxConflict).
+// O HISTÓRICO (History) lista o texto daqui que o motor substituiu, com
+// Restore (restoreFdxJournalEntry) e Delete (deleteFdxJournalEntry, com
+// confirmação: é uma cópia do texto do roteirista) — o jeito de liberar lugar
+// quando o histórico enche.
+//
+// O caminho de volta (fase 1 do "Send to Final Draft"): o roteiro do app é
+// editável durante o cowork e o que ele tem de diferente do arquivo é a lista
+// de saída do motor. A janela diz quantas mudanças do board ainda não estão no
+// arquivo, com "Review & send…" (SendToFinalDraftDialog) e "Backups…" (as
+// cópias que o shell guarda do arquivo: CoworkBackupsDialog); depois de um
+// envio, a linha "Sent…" com o Undo.
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { flushPushNow } from '../../data/desktop-lifecycle';
 import {
-  bindFdxSync, chooseFdxCandidate, confirmFdxCandidate, discardFdxCandidate, dismissFdxUndo, fdxEditUnlocked, openFdxSync,
-  resolveMissingScene, setFdxAuto, stopFdxSync, syncFdxNow, undoFdxResync,
+  bindFdxSync, chooseFdxCandidate, confirmFdxCandidate, deleteFdxJournalEntry, discardFdxCandidate, dismissFdxSharedWith, dismissFdxUndo,
+  moveFdxCoworkHere, openFdxSync, resolveMissingScene, restoreFdxJournalEntry, setFdxAuto, stopFdxSync,
+  syncFdxNow, undoFdxResync, JOURNAL_KIND_LABEL,
 } from '../../lib/fdxSync';
 import { coworkExt, isFountainFile } from '../../lib/fountainCowork';
 import type { BraindumpLogEntry } from '../../lib/freeformApi';
 import { BD_ORANGE, StagedRow, type StagedStripRow } from '../Freeform/corkboard/panels';
+import { CoworkBackupsDialog, UndoSendDialog } from './CoworkBackupsDialog';
+import { SentLine, showSentLine } from './CoworkBar';
+import { ConflictResolveButtons, conflictText, plural, SendToFinalDraftDialog } from './SendToFinalDraftDialog';
 import { useFdxSync } from './useFdxSync';
 
 /** O strip do board, emprestado à janela do cowork: as MESMAS linhas (já
@@ -70,6 +89,13 @@ export async function startFdxCowork(): Promise<void> {
 function hhmmss(iso?: string): string {
   if (!iso) return '';
   try { return new Date(iso).toLocaleTimeString(); } catch { return iso; }
+}
+
+/** Data + hora (o histórico atravessa dias). */
+function whenOf(iso?: string): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? iso : d.toLocaleString();
 }
 
 /** Uma linha do strip é DO COWORK quando o braindump que a levantou foi um
@@ -214,11 +240,50 @@ export function FdxCoworkControl({ storyId, auth, onSynced, onAiJob, strip }: Pr
   const fileMissing = !snap.active && !!snap.fileMissing;
   const [missingDismissed, setMissingDismissed] = useState(false);
   useEffect(() => { if (!snap.fileMissing) setMissingDismissed(false); }, [snap.fileMissing]);
-  const showMissingDialog = fileMissing && !snap.candidate && !missingDismissed;
+  // A recusa do "um arquivo, uma story" tem o próprio diálogo: o do arquivo
+  // perdido espera atrás dela.
+  const sharedWith = snap.sharedWith;
+  const showMissingDialog = fileMissing && !snap.candidate && !sharedWith && !missingDismissed;
+  // Cards que mudaram aqui E no arquivo (snapshots antigos/mocks podem não ter os campos).
+  const conflicts = snap.conflicts ?? [];
+  const resolvingConflictIds = snap.resolvingConflictIds ?? [];
+  // O histórico: o texto daqui que o motor substituiu (o mais novo primeiro).
+  const journal = snap.journal ?? [];
+  const [restoringId, setRestoringId] = useState<string | null>(null);
+  const restore = (entryId: string): void => {
+    setRestoringId(entryId);
+    void restoreFdxJournalEntry(storyId, entryId)
+      .then((ok) => { if (ok) onSynced?.(); })
+      .finally(() => setRestoringId(null));
+  };
+  /** A story de um Sync now pedido aqui que ainda não respondeu: o motor pede
+   *  antes o save que um editor de roteiro aberto (o embutido no Sandbox)
+   *  segura, e ele pode demorar. */
+  const [syncAskedFor, setSyncAskedFor] = useState<string | null>(null);
+  const syncAsked = syncAskedFor === storyId;
+  const syncNow = (): void => {
+    if (syncAsked) return;
+    setSyncAskedFor(storyId);
+    void Promise.resolve(syncFdxNow())
+      .catch(() => undefined)
+      .then(() => setSyncAskedFor((cur) => (cur === storyId ? null : cur)));
+  };
+  // Delete de uma cópia: pede confirmação na própria linha (apaga uma cópia do
+  // texto do roteirista; é o que libera lugar quando o histórico enche).
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const deleteCopy = (entryId: string): void => {
+    setConfirmDeleteId(null);
+    deleteFdxJournalEntry(storyId, entryId);
+  };
+  // O caminho de volta: a revisão do envio, as cópias do arquivo, o Undo.
+  const [sendDialog, setSendDialog] = useState<null | 'send' | 'backups' | 'undo'>(null);
+  const [dismissedSend, setDismissedSend] = useState<string | null>(null);
 
   // ---- Inativo: nada flutuando — o "Open .fdx" vive no empty state do board
   // (startFdxCowork). Os effects acima continuam vinculando o motor à story.
-  if (!snap.active && !fileMissing && !snap.candidate && !snap.undo) return null;
+  if (!snap.active && !fileMissing && !snap.candidate && !snap.undo && !sharedWith) return null;
+  // Só a recusa (o cowork não começou): o diálogo, sem chip.
+  const refusalOnly = !snap.active && !fileMissing && !snap.candidate && !snap.undo;
 
   // Os textos seguem o formato do arquivo da story: um .fountain não é "o
   // arquivo do Final Draft", e o auto-sync dele espera o arquivo sossegar.
@@ -226,6 +291,8 @@ export function FdxCoworkControl({ storyId, auth, onSynced, onAiJob, strip }: Pr
   const fountain = isFountainFile(coworkFileName);
   const coworkLabel = `${coworkExt(coworkFileName)} cowork`;
   const sourceApp = fountain ? 'Fountain' : 'Final Draft';
+  // A lista de saída do motor (snapshots antigos/mocks podem não ter o campo).
+  const toSend = !fileMissing && snap.active ? snap.outgoing?.ready ?? 0 : 0;
 
   // ---- Ativo: painel de status + controles -------------------------------
   const dotColor = fileMissing ? '#ef4444' : snap.status === 'syncing' || snap.pending ? '#5dd4c8' : snap.status === 'error' ? '#ef4444' : snap.dirty ? '#eab308' : '#4ecdc4';
@@ -258,7 +325,7 @@ export function FdxCoworkControl({ storyId, auth, onSynced, onAiJob, strip }: Pr
           : snap.lastSyncAt
             ? 'Synced'
             : 'Waiting';
-  const chipStatus = fileMissing ? 'File not found' : liveChip;
+  const chipStatus = fileMissing ? 'File not found' : `${liveChip}${toSend ? ` · ${toSend} to send` : ''}`;
   const chipTone = fileMissing || snap.status === 'error' ? '#f87171' : busy ? '#5dd4c8' : snap.dirty ? '#eab308' : 'rgba(255,255,255,0.5)';
   const run = snap.lastRun;
   // A prose do braindump que mintou a linha (o pin "In your words"): o id da
@@ -278,6 +345,33 @@ export function FdxCoworkControl({ storyId, auth, onSynced, onAiJob, strip }: Pr
   const report = snap.candidate?.report;
   const dialogs = (
     <>
+      {sharedWith ? (
+        // Um arquivo, uma story: o arquivo escolhido já está no cowork de outra.
+        <CoworkDialog
+          title={`${sharedWith.fileName} is coworking with another story`}
+          actions={(
+            <>
+              <button type="button" style={btnSmall} onClick={() => dismissFdxSharedWith()}>Cancel</button>
+              <button
+                type="button"
+                style={btnPrimary}
+                onClick={() => { void moveFdxCoworkHere().then(() => onSynced?.()); }}
+                title="Stop the cowork in the other story (its board keeps everything already synced) and start it here with this file"
+              >
+                Move it here
+              </button>
+            </>
+          )}
+        >
+          <p style={{ margin: '0 0 8px' }} data-testid="cowork-shared-with">
+            This file is already coworking with another story. Stop it there, or move it here.
+          </p>
+          <p style={{ margin: 0, opacity: 0.7 }}>
+            One file follows one story, so two boards never pull the same screenplay in different directions.
+            Moving it stops the cowork there; that board keeps everything it already synced.
+          </p>
+        </CoworkDialog>
+      ) : null}
       {showMissingDialog ? (
         <CoworkDialog
           title={`${sourceApp} file not found`}
@@ -345,12 +439,62 @@ export function FdxCoworkControl({ storyId, auth, onSynced, onAiJob, strip }: Pr
           <button type="button" aria-label="Dismiss" style={{ ...btnSmall, background: 'transparent', border: '1px solid transparent', color: 'rgba(255,255,255,0.5)' }} onClick={() => dismissFdxUndo()}>✕</button>
         </div>
       ) : null}
+      {sendDialog === 'send' ? <SendToFinalDraftDialog onClose={() => setSendDialog(null)} onSynced={onSynced} /> : null}
+      {sendDialog === 'backups' ? <CoworkBackupsDialog onClose={() => setSendDialog(null)} onRestored={() => onSynced?.()} /> : null}
+      {sendDialog === 'undo' ? <UndoSendDialog onClose={() => setSendDialog(null)} onDone={() => onSynced?.()} /> : null}
     </>
   );
 
+  // A recusa sem cowork ligado: só o diálogo (um chip diria "Synced" de nada).
+  if (refusalOnly) return <div style={wrapPanel}>{dialogs}</div>;
+
+  // ---- Conflitos: mudou aqui E no arquivo ----------------------------------
+  // Nada foi sobrescrito; o roteirista escolhe card a card. Os textos seguem o
+  // formato do arquivo (um .fountain não é o Final Draft).
+  const fileSide = fountain ? 'the file' : 'Final Draft';
+  // Um conflito de envio desfeito ('reverted': o Final Draft salvou a cópia de
+  // ANTES do envio por cima dele) tem o próprio grupo, âmbar: o texto daqui
+  // está a salvo; os botões são os mesmos.
+  const conflictGroup = (list: typeof conflicts, title: string, testId: string): JSX.Element | null => (list.length ? (
+    <div
+      data-testid={testId}
+      style={{ marginBottom: 10, padding: '8px 10px', borderRadius: 8, background: 'rgba(234,179,8,0.08)', border: '1px solid rgba(234,179,8,0.35)' }}
+    >
+      <div style={{ fontSize: 10, letterSpacing: 0.6, textTransform: 'uppercase', color: '#eab308', fontWeight: 700 }}>
+        {title}
+        <span style={{ fontSize: 12, color: 'rgba(255,255,255,0.45)', marginLeft: 8, letterSpacing: 0, textTransform: 'none', fontWeight: 500 }}>{list.length}</span>
+      </div>
+      <ul style={{ margin: '6px 0 0 0', padding: 0, listStyle: 'none', display: 'flex', flexDirection: 'column', gap: 8 }}>
+        {list.map((c) => (
+          <li key={c.eventId} data-testid={`cowork-conflict-${c.eventId}`}>
+            <div style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontWeight: 600 }} title={c.heading}>{c.heading}</div>
+            <div style={{ fontSize: 11, lineHeight: 1.45, color: c.kind === 'reverted' ? '#eab308' : 'rgba(255,255,255,0.6)', margin: '2px 0 4px' }}>
+              {conflictText(c, fountain)}
+            </div>
+            {/* Sem a versão do arquivo que o conflito registrou: o botão diz por quê. */}
+            <ConflictResolveButtons
+              conflict={c}
+              fountain={fountain}
+              resolving={resolvingConflictIds.includes(c.eventId)}
+              onResolved={() => onSynced?.()}
+            />
+          </li>
+        ))}
+      </ul>
+    </div>
+  ) : null);
+  const revertedConflicts = conflicts.filter((c) => c.kind === 'reverted');
+  const conflictSection = conflicts.length ? (
+    <>
+      {conflictGroup(conflicts.filter((c) => c.kind !== 'reverted'), `Changed here and in ${fileSide}`, 'cowork-conflicts')}
+      {conflictGroup(revertedConflicts, 'Older copy saved over your send', 'cowork-conflicts-reverted')}
+    </>
+  ) : null;
+
   // ---- Minimizada: o chip ------------------------------------------------
   // Mesmo ponto de ancoragem da janela. Carrega o que a janela tem de mais
-  // urgente: o ponto de status e quantas perguntas esperam resposta.
+  // urgente: o ponto de status, quantos conflitos e quantas perguntas esperam
+  // resposta.
   if (minimized) {
     return (
       <div style={wrapPanel}>
@@ -376,6 +520,11 @@ export function FdxCoworkControl({ storyId, auth, onSynced, onAiJob, strip }: Pr
           />
           {coworkLabel}
           <span style={{ fontWeight: 500, color: chipTone, transition: 'color 200ms', fontVariantNumeric: 'tabular-nums' }}>{chipStatus}</span>
+          {conflicts.length ? (
+            <span style={{ fontSize: 10.5, fontWeight: 700, padding: '2px 7px', borderRadius: 999, background: 'rgba(234,179,8,0.16)', color: '#eab308', border: '1px solid rgba(234,179,8,0.45)' }}>
+              {conflicts.length} to resolve
+            </span>
+          ) : null}
           {coworkRows.length ? (
             <span style={{ fontSize: 10.5, fontWeight: 700, padding: '2px 7px', borderRadius: 999, background: 'rgba(230,126,34,0.18)', color: BD_ORANGE, border: '1px solid rgba(230,126,34,0.45)' }}>
               {coworkRows.length} to confirm
@@ -416,6 +565,8 @@ export function FdxCoworkControl({ storyId, auth, onSynced, onAiJob, strip }: Pr
           </button>
         </div>
 
+        {conflictSection}
+
         <div style={{ opacity: 0.7, marginBottom: 4, wordBreak: 'break-all' }}>
           {fileMissing ? snap.fileMissing : snap.fileName}{!fileMissing && snap.title ? ` · “${snap.title}”` : ''}
         </div>
@@ -424,25 +575,73 @@ export function FdxCoworkControl({ storyId, auth, onSynced, onAiJob, strip }: Pr
             <strong>{snap.sceneCount}</strong> scenes in file · {snap.mappedCount} on board
             {snap.cardCount && snap.cardCount !== snap.mappedCount ? ` (${snap.cardCount} cards)` : ''}
             {snap.missing.length ? <> · <span style={{ color: '#eab308' }}>{snap.missing.length} missing</span></> : null}
+            {conflicts.length ? <> · <span style={{ color: '#eab308' }}>{conflicts.length} to resolve</span></> : null}
             {coworkRows.length ? <> · <span style={{ color: BD_ORANGE }}>{coworkRows.length} to confirm</span></> : null}
           </div>
         )}
         <div style={{ marginBottom: 8, color: fileMissing || snap.status === 'error' ? '#f87171' : 'rgba(255,255,255,0.8)' }}>{statusLine}</div>
-        {fileMissing ? null : (
-          // A trava do cowork (FdxCoworkLockBar): o arquivo é o roteiro. Dito
-          // aqui também, onde o roteirista mexe nos cards.
-          <div style={{ marginBottom: 8, opacity: 0.7, lineHeight: 1.45 }} data-testid="cowork-follows">
-            {fdxEditUnlocked(storyId)
-              ? 'Script editing is unlocked: the screenplay follows the board’s card order again.'
-              : 'The screenplay follows this file: its text, scenes and order. Moving or trashing cards here doesn’t change it.'}
-            {run?.trashedKept && !fdxEditUnlocked(storyId)
-              ?` ${run.trashedKept} trashed card(s) still have their scene in the file, so the screenplay keeps them. Restore them from the Trash to see them here.`
-              : ''}
+        {!fileMissing && run?.trashedKept ? (
+          // Cards apagados no board cujas cenas o arquivo ainda tem: a cena
+          // fica presa ao card (no Trash), sem ir de novo para a IA.
+          <div style={{ marginBottom: 8, opacity: 0.7, lineHeight: 1.45 }} data-testid="cowork-trashed-kept">
+            {run.trashedKept} trashed card(s) still have their scene in the file; the cowork makes no new cards for them. Restore them from the Trash to see them here.
           </div>
-        )}
+        ) : null}
+        {!fileMissing && snap.active && !fountain ? (
+          // O caminho de volta: o que o roteiro daqui tem de diferente do
+          // arquivo (a lista de saída do motor) e as cópias do arquivo.
+          <div style={{ marginBottom: 8, display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }} data-testid="cowork-outgoing">
+            {toSend ? (
+              <>
+                <span style={{ color: '#5dd4c8' }}>{plural(toSend, 'board change')} {toSend === 1 ? 'isn’t' : 'aren’t'} in the file yet</span>
+                <button type="button" style={{ ...btnSmall, padding: '3px 8px' }} onClick={() => setSendDialog('send')}>Review &amp; send…</button>
+              </>
+            ) : snap.outgoing?.blockedReason ? (
+              <span style={{ opacity: 0.6 }} title={snap.outgoing.blockedReason}>Sending to the file is off: {snap.outgoing.blockedReason}</span>
+            ) : snap.outgoing?.blocked ? (
+              <>
+                <span style={{ opacity: 0.6 }}>{plural(snap.outgoing.blocked, 'board change')} can’t go to the file from here</span>
+                <button type="button" style={{ ...btnSmall, padding: '3px 8px' }} onClick={() => setSendDialog('send')}>Review…</button>
+              </>
+            ) : null}
+            <button
+              type="button"
+              onClick={() => setSendDialog('backups')}
+              title="The copies of the file the app keeps: the original, and before and after every send"
+              style={{ background: 'transparent', border: 'none', padding: 0, color: 'rgba(255,255,255,0.55)', textDecoration: 'underline', cursor: 'pointer', fontSize: 12, fontFamily: FONT, marginLeft: toSend || snap.outgoing?.blocked || snap.outgoing?.blockedReason ? 'auto' : 0 }}
+            >
+              Backups…
+            </button>
+          </div>
+        ) : null}
+        {!fileMissing && snap.lastSend && showSentLine(snap.lastSend, dismissedSend) ? (
+          <div style={{ marginBottom: 8, padding: '6px 8px', borderRadius: 8, background: 'rgba(93,212,200,0.08)', color: 'rgba(255,255,255,0.85)' }}>
+            <SentLine
+              lastSend={snap.lastSend}
+              fileName={snap.fileName ?? 'the file'}
+              onUndo={() => setSendDialog('undo')}
+              onBackups={() => setSendDialog('backups')}
+              onDismiss={() => setDismissedSend(snap.lastSend?.sendId ?? null)}
+            />
+          </div>
+        ) : null}
         {fileMissing ? (
           <div style={{ marginBottom: 8, opacity: 0.7, lineHeight: 1.45 }}>
             Moved, renamed, deleted or on another computer. Choose it again — the board and its scene map stay as they are until you confirm.
+          </div>
+        ) : null}
+        {fileMissing && !fountain ? (
+          // As cópias do arquivo sumido (apagado por engano, um sync que o tirou):
+          // o caminho de volta ao original, mesmo sem o arquivo para restaurar.
+          <div style={{ marginBottom: 8 }}>
+            <button
+              type="button"
+              onClick={() => setSendDialog('backups')}
+              title="The copies of the file the app kept: the original, and before and after every send"
+              style={{ background: 'transparent', border: 'none', padding: 0, color: 'rgba(255,255,255,0.55)', textDecoration: 'underline', cursor: 'pointer', fontSize: 12, fontFamily: FONT }}
+            >
+              Backups…
+            </button>
           </div>
         ) : null}
         {snap.status !== 'error' && snap.lastError ? (
@@ -456,6 +655,7 @@ export function FdxCoworkControl({ storyId, auth, onSynced, onAiJob, strip }: Pr
             {run.attached ? `${run.attached} merged into AI cards · ` : ''}
             {run.adopted ? `${run.adopted} adopted · ` : ''}
             {run.saved} saved · {run.extracted} extracted
+            {run.held ? ` · ${run.held} held` : ''}
             {run.renamed ? ` · ${run.renamed} renamed` : ''}
             {run.errors ? ` · ${run.errors} errors` : ''}
           </div>
@@ -541,6 +741,70 @@ export function FdxCoworkControl({ storyId, auth, onSynced, onAiJob, strip }: Pr
           </details>
         ) : null}
 
+        {journal.length ? (
+          // O histórico do cowork: o texto daqui que o motor substituiu (primeira
+          // sync sem base, "Use Final Draft's", Keep de uma cena que saiu do
+          // arquivo). Restore devolve o texto às páginas do card; fechado por
+          // padrão — é a rede de segurança, não uma pergunta.
+          <details style={{ marginBottom: 8 }} data-testid="cowork-history">
+            <summary style={{ cursor: 'pointer', opacity: 0.8 }}>
+              History
+              <span style={{ fontSize: 12, color: 'rgba(255,255,255,0.45)', marginLeft: 8 }}>{journal.length}</span>
+            </summary>
+            <div style={{ fontSize: 11, lineHeight: 1.45, color: 'rgba(255,255,255,0.5)', margin: '4px 0' }}>
+              Text from here that the cowork replaced. Restore puts it back on the card&apos;s pages. When History is full,
+              restoring or deleting a copy of the same kind (the tag on each line) makes room.
+            </div>
+            <ul style={{ margin: '6px 0 0 0', padding: 0, listStyle: 'none', display: 'flex', flexDirection: 'column', gap: 4, maxHeight: '24vh', overflowY: 'auto' }}>
+              {journal.map((j) => {
+                const why = j.reason === 'use-file'
+                  ? `Replaced with ${fileSide}'s version`
+                  : j.reason === 'restore'
+                    ? 'Replaced when you restored another copy'
+                    : 'Replaced when the file was first synced here';
+                if (confirmDeleteId === j.id) {
+                  return (
+                    <li key={j.id} data-testid={`cowork-history-${j.id}`} style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                      <span style={{ flex: 1, minWidth: 0, color: '#f87171' }}>Delete this copy of your text? It can&apos;t be restored after.</span>
+                      <button type="button" onClick={() => deleteCopy(j.id)} style={{ ...btnSmall, padding: '3px 7px', color: '#f87171' }}>Yes, delete</button>
+                      <button type="button" onClick={() => setConfirmDeleteId(null)} style={{ ...btnSmall, padding: '3px 7px' }}>Cancel</button>
+                    </li>
+                  );
+                }
+                return (
+                  <li key={j.id} data-testid={`cowork-history-${j.id}`} style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', opacity: 0.85 }} title={`${j.heading} — ${why}, ${whenOf(j.at)}${j.restoredAt ? `; restored ${whenOf(j.restoredAt)}` : ''}`}>
+                      {j.heading}
+                      {/* O tipo da cópia: a mensagem do histórico cheio aponta as cópias por ele. */}
+                      <span data-testid={`cowork-history-kind-${j.id}`} style={{ opacity: 0.55 }}> · {JOURNAL_KIND_LABEL[j.reason] ?? j.reason}</span>
+                      <span style={{ opacity: 0.55 }}> · {whenOf(j.at)}</span>
+                      {j.restoredAt ? <span data-testid={`cowork-history-restored-${j.id}`} style={{ opacity: 0.55 }}> · restored</span> : null}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={restoringId === j.id}
+                      onClick={() => restore(j.id)}
+                      title={`${why}. Restore puts this text back on the card's pages.`}
+                      style={{ ...btnSmall, padding: '3px 7px', opacity: restoringId === j.id ? 0.5 : 1 }}
+                    >
+                      Restore
+                    </button>
+                    <button
+                      type="button"
+                      disabled={restoringId === j.id}
+                      onClick={() => setConfirmDeleteId(j.id)}
+                      title="Delete this copy from History (you confirm first)"
+                      style={{ ...btnSmall, padding: '3px 7px', background: 'transparent', color: 'rgba(255,255,255,0.5)', opacity: restoringId === j.id ? 0.5 : 1 }}
+                    >
+                      Delete
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          </details>
+        ) : null}
+
         <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
           {fileMissing ? (
             <button
@@ -567,10 +831,10 @@ export function FdxCoworkControl({ storyId, auth, onSynced, onAiJob, strip }: Pr
           </button>
           <button
             type="button"
-            onClick={() => void syncFdxNow()}
-            disabled={snap.status === 'syncing'}
+            onClick={syncNow}
+            disabled={syncAsked || snap.status === 'syncing'}
             title="Run a sync now with the latest snapshot of the file"
-            style={{ ...btnPrimary, padding: '5px 10px', fontSize: 12, boxShadow: 'none', opacity: snap.status === 'syncing' ? 0.6 : 1 }}
+            style={{ ...btnPrimary, padding: '5px 10px', fontSize: 12, boxShadow: 'none', opacity: syncAsked || snap.status === 'syncing' ? 0.6 : 1 }}
           >
             {snap.status === 'syncing' ? 'Syncing…' : 'Sync now'}
           </button>
